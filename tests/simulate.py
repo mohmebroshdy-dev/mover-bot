@@ -452,6 +452,22 @@ async def t_bulk_codes():
     print("PASS 15: لصقة أكواد — اتنين فتحوا، واحد اترفض، وملخص واضح؛ وكلها غلط ليها رسالة")
 
 
+async def t_live_paste():
+    """اللصقة الحقيقية اللي بعتها من المنيو من غير ما يدوس أضف رقم."""
+    def factory():
+        return FakeClient(expected_code="12345")
+
+    app, api, store = make_app(factory)
+    await msg(app, "/start")
+    paste = ("+22383769355\n+22392608584\n+22376751481\n+22373117391\n+22372074866\n"
+             "+22375011882\n+22393671708\n+22390131708\n+22382121330\n+22375666891")
+    await msg(app, paste)
+    assert len(app.pendings(OWNER)) == 10, len(app.pendings(OWNER))
+    assert "بعتّ كود لـ <b>10</b> رقم" in api.last(), api.last()
+    assert "+22383769355" in api.last()
+    print("PASS 16: اللصقة الحقيقية (10 أرقام) من المنيو طلبت كود لكل واحد")
+
+
 async def t_stale_callback():
     """دوسة قديمة: تيليجرام بيرفض answerCallbackQuery، بس الفعل لازم يتنفّذ."""
     app, api, store = make_app(lambda: FakeClient())
@@ -493,6 +509,7 @@ async def main():
     await t_multi_pending()
     await t_paste_and_match()
     await t_bulk_codes()
+    await t_live_paste()
     await t_stale_callback()
     await t_dev_and_channel()
     print("\nكل الاختبارات عدّت ✅")
