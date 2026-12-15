@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""محاكاة كاملة للبوت من غير تيليجرام — الأزرار، الأرقام، الكود، 2FA، والتشغيل."""
+
+import asyncio
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import mover_bot as mb
+from telethon import errors
+from telethon.tl.types import Channel, User, UserStatusOffline, UserStatusOnline
+
+ONLINE = UserStatusOnline(expires=None)
+OFFLINE = UserStatusOffline(was_online=None)
+OWNER = 555
+
+
+def user(uid, name, online=True, bot=False):
+    return User(id=uid, first_name=name, status=ONLINE if online else OFFLINE, bot=bot)
+
+
+# --------------------------- بدائل تيليجرام ---------------------------
+
+
+class FakeSession:
+    def __init__(self, value="sess"):
+        self.value = value
+
+    def save(self):
+        return self.value
+
+
+class FakeClient:
+    def __init__(self, members=None, needs_2fa=False, code_hash="hash", authorized=True):
+        self.members = members or []
+        self.needs_2fa = needs_2fa
+        self.code_hash = code_hash
+        self.authorized = authorized
+        self.session = FakeSession()
+        self.dest_members = []
+
+    async def connect(self):
+        return None
+
+    async def is_user_authorized(self):
+        return self.authorized
+
+    async def send_code_request(self, phone):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(phone_code_hash=self.code_hash)
+
+    async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
+        if code is not None and self.needs_2fa:
+            raise errors.SessionPasswordNeededError(request=None)
+        self.authorized = True
+
+    async def get_me(self):
+        return User(id=1, first_name="بلاك")
+
+    async def get_entity(self, ref):
+        return Channel(id=9, title=str(ref), photo=None, date=None, megagroup=True)
+
+    async def iter_participants(self, entity, aggressive=True):
+        for m in self.members:
+            yield m
+
+    async def __call__(self, request):
+        return True
+
+
+class FakeAPI:
+    def __init__(self, answer_ok=True):
+        self.sent = []
+        self.edited = []
+        self._mid = 100
+        self.answer_ok = answer_ok
+        self.sent_count = 0
+
+    async def send(self, chat_id, text, markup=None):
+        self._mid += 1
+        self.sent_count += 1
+        self.sent.append({"chat": chat_id, "text": text, "markup": markup, "id": self._mid})
+        return self._mid
+
+    async def edit(self, chat_id, message_id, text, markup=None):
+        self.edited.append({"chat": chat_id, "id": message_id, "text": text, "markup": markup})
+
+    async def answer(self, callback_id, text=""):
+        return self.answer_ok
+
+    def last(self):
+        return self.sent[-1]["text"]
+
+
+class FakeStore:
+    def __init__(self):
+        self.data = {}
+        self.accounts = {}
+
+    def get(self, k, default=None):
+        return self.data.get(k, default)
+
+    def set(self, k, v):
+        self.data[k] = v
+
+    def delete(self, k):
+        self.data.pop(k, None)
+
+    def save_account(self, phone, session, api_id, api_hash):
+        self.accounts[phone] = {"phone": phone, "session": session, "api_id": api_id, "api_hash": api_hash}
+
+    def account(self, phone):
+        return self.accounts.get(phone)
+
+    def delete_account(self, phone):
+        self.accounts.pop(phone, None)
+
+    def last_account(self):
+        return next(reversed(self.accounts.values()), None) if self.accounts else None
+
+
+def make_app(client_factory, store=None):
+    cfg = mb.Config(bot_token="x", owner_id=OWNER, api_id=123, api_hash="abc",
+                    delay_min=0, delay_max=0, dev_username="Mr_ll7ll", updates_url="https://t.me/updates")
+    api = FakeAPI()
+    store = store or FakeStore()
+    app = mb.App(cfg, store, api)
+    app.owner = OWNER
+
+    async def new_client(session=""):
+        return client_factory()
+
+    app.new_client = new_client
+    return app, api, store
+
+
+async def msg(app, text):
+    await app.on_message({"chat": {"id": OWNER}, "from": {"id": OWNER}, "text": text})
+
+
+async def cb(app, data):
+    await app.on_callback({"id": "1", "data": data, "from": {"id": OWNER}, "message": {"chat": {"id": OWNER}}})
+
+
+# --------------------------- الاختبارات ---------------------------
+
+
+async def t_menu():
+    app, api, _ = make_app(lambda: FakeClient())
+    await msg(app, "/start")
+    text = api.last()
+    assert "أضف رقم" in str(mb.MAIN_KB) and "ابدأ النقل" in str(mb.MAIN_KB)
+    assert "ابدأ النقل" in text and "أضف رقم" in text
+    assert "<blockquote expandable>" in text, text
+    assert "👤 الحساب:" in text and "مفيش رقم مضاف" in text
+    print("PASS 1: رسالة الشرح والمنيو (أضف رقم / ابدأ النقل / المطور / التحديثات)")
+
+
+async def t_add_number_ok_no_2fa():
+    app, api, store = make_app(lambda: FakeClient(needs_2fa=False))
+    await cb(app, "addnum")
+    assert api.last() == mb.ASK_PHONE and "اكتب رقمك" in api.last()
+    await msg(app, "01012345678")
+    assert "كود البلد" in api.last(), api.last()
+    await msg(app, "+201012345678")
+    assert "سليم يا معلم" in api.last(), api.last()
+    assert "الكود" in api.last()
+    await msg(app, "12345")
+    joined = "\n".join(m["text"] for m in api.sent)
+    assert "الباسورد" not in joined, "مفيش 2FA مفيش رسالة باسورد"
+    assert "الرقم جاهز" in api.last()
+    assert "+201012345678" in store.accounts, store.accounts
+    print("PASS 2: رقم سليم → كود → من غير 2FA مفيش رسالة باسورد")
+
+
+async def t_add_number_2fa():
+    app, api, _ = make_app(lambda: FakeClient(needs_2fa=True))
+    await cb(app, "addnum")
+    await msg(app, "+201012345678")
+    await msg(app, "12345")
+    assert "باسورد" in api.last(), api.last()
+    await msg(app, "mypass")
+    assert "الرقم جاهز" in api.last()
+    print("PASS 3: حساب فيه 2FA → رسالة باسورد لوحدها → بعدها جاهز")
+
+
+async def t_restricted_number_known():
+    store = FakeStore()
+    store.set("restricted:+201012345678", {"at": time.time(), "seconds": 23 * 3600 + 59 * 60})
+    app, api, _ = make_app(lambda: FakeClient(), store)
+    await cb(app, "addnum")
+    await msg(app, "+201012345678")
+    assert "الرقم ده متقيد يا معلم" in api.last(), api.last()
+    assert "23 ساعة" in api.last(), api.last()
+    print("PASS 4: رقم متقيد بمدة معروفة → «متقيد يا معلم» + المدة")
+
+
+async def t_restricted_number_unknown():
+    store = FakeStore()
+    store.set("restricted:+201012345678", {"at": time.time(), "seconds": 0})
+    app, api, _ = make_app(lambda: FakeClient(), store)
+    await cb(app, "addnum")
+    await msg(app, "+201012345678")
+    assert "الرقم ده متقيد يا معلم" in api.last()
+    assert "استنى لحد ما يتفك" in api.last(), api.last()
+    print("PASS 5: رقم متقيد بمدة مش معروفة → «استنى لحد ما يتفك»")
+
+
+async def t_start_without_number():
+    app, api, _ = make_app(lambda: FakeClient())
+    await cb(app, "start")
+    assert "أضف رقم" in api.last(), api.last()
+    print("PASS 6: «ابدأ النقل» من غير رقم → يطلب إضافة رقم")
+
+
+async def t_run_live_message():
+    src = [user(1, "بلاك"), user(2, "أحمد"), user(3, "سارة", online=False), user(4, "قديم"), user(6, "محمود")]
+    dest = [user(4, "قديم")]
+
+    calls = []
+
+    async def fake_add(client, d, u):
+        calls.append(u.id)
+
+    mb.add_member = fake_add
+
+    client = FakeClient(members=src)
+    client.dest_members = dest
+    app, api, store = make_app(lambda: client)
+
+    async def resolve(cl, ref):
+        return Channel(id=1 if "src" in ref else 2, title=ref, photo=None, date=None, megagroup=True)
+
+    mb.resolve_chat = resolve
+
+    async def participants(cl, entity):
+        return dest if entity.id == 2 else src
+
+    mb.all_participants = participants
+
+    app.clients[OWNER] = client
+    app.save_chat(OWNER, "source", "src", "شات المصدر")
+    app.save_chat(OWNER, "dest", "dst", "شات الهدف")
+    app.state(OWNER).update({"step": "confirm", "phone": "+201012345678"})
+    await cb(app, "go")
+    await asyncio.sleep(0.2)
+
+    progress_sends = [m for m in api.sent if "النقل شغال" in m["text"]]
+    assert len(progress_sends) == 1, f"رسالة تقدم واحدة بس، لقيت {len(progress_sends)}"
+    assert calls == [1, 2, 6], calls
+    assert all(e["id"] == progress_sends[0]["id"] for e in api.edited), "التعديل على نفس الرسالة"
+    texts = [e["text"] for e in api.edited]
+    assert any("تمت إضافة بلاك · 1" in t and "<blockquote>" in t for t in texts), texts[:3]
+    assert any("تمت إضافة أحمد · 2" in t for t in texts)
+    assert "مش أونلاين" in texts[-1]
+    assert "خلصت" in api.edited[-1]["text"]
+    print("PASS 7: رسالة واحدة بتتعدل في مكانها + الأسماء والعدّاد + التخطي")
+
+
+async def t_restricted_during_run():
+    src = [user(1, "بلاك"), user(2, "أحمد")]
+
+    async def fake_add(client, d, u):
+        if u.id == 2:
+            raise errors.PeerFloodError(request=None)
+
+    mb.add_member = fake_add
+    client = FakeClient(members=src)
+    app, api, store = make_app(lambda: client)
+
+    async def resolve(cl, ref):
+        return Channel(id=1 if "src" in ref else 2, title=ref, photo=None, date=None, megagroup=True)
+
+    async def participants(cl, entity):
+        return [] if entity.id == 2 else src
+
+    mb.resolve_chat = resolve
+    mb.all_participants = participants
+
+    app.clients[OWNER] = client
+    app.save_chat(OWNER, "source", "src", "شات المصدر")
+    app.save_chat(OWNER, "dest", "dst", "شات الهدف")
+    app.state(OWNER).update({"step": "confirm", "phone": "+2010999"})
+    await cb(app, "go")
+    await asyncio.sleep(0.2)
+
+    last = api.edited[-1]["text"]
+    assert "الرقم ده متقيد إضافة يا معلم" in last, last
+    assert "تمت إضافة بلاك · 1" in last
+    assert store.get("restricted:+2010999") is not None, "المفروض يتسجل إن الرقم اتقيد"
+    assert any(b["callback_data"] == "newnum" for row in api.edited[-1]["markup"]["inline_keyboard"] for b in row)
+    print("PASS 8: التقيد وسط النقل → رسالة التقيد + الزرار + تسجيل الرقم")
+
+
+async def t_saved_chats():
+    client = FakeClient()
+    app, api, store = make_app(lambda: client)
+
+    async def resolve(cl, ref):
+        return Channel(id=1, title=f"اسم {ref}", photo=None, date=None, megagroup=True)
+
+    mb.resolve_chat = resolve
+    app.clients[OWNER] = client
+
+    await cb(app, "setsrc")
+    assert "الحالي:" in api.last() and "مش متحددة" in api.last(), api.last()
+    assert "تغيير الشات" in str(api.sent[-1]["markup"]), api.last()
+    await cb(app, "editsrc")
+    assert "لينك الشات" in api.last(), api.last()
+    await msg(app, "https://t.me/srcgroup")
+    assert "اتحفظت" in api.last() and "اسم https://t.me/srcgroup" in api.last(), api.last()
+    assert "📥 الشات اللي هناخد منه: <b>اسم https://t.me/srcgroup</b>" in api.last()
+
+    await cb(app, "setdst")
+    assert "تغيير الشات" in str(api.sent[-1]["markup"])
+    await cb(app, "editdst")
+    await msg(app, "https://t.me/dstgroup")
+    assert "📤 الشات اللي هننقل له: <b>اسم https://t.me/dstgroup</b>" in api.last(), api.last()
+
+    await cb(app, "start")
+    confirm = api.last()
+    assert "تأكيد النقل" in confirm and "اسم https://t.me/srcgroup" in confirm and "اسم https://t.me/dstgroup" in confirm, confirm
+
+    await msg(app, "/start")
+    menu = api.last()
+    assert "📥 الشات اللي هناخد منه: <b>اسم https://t.me/srcgroup</b>" in menu
+    assert "📤 الشات اللي هننقل له: <b>اسم https://t.me/dstgroup</b>" in menu
+    print("PASS 10: القناتين بيتحفظوا ويظهروا في المنيو، و«ابدأ النقل» بيأكد بس")
+
+
+async def t_swap_number():
+    app, api, store = make_app(lambda: FakeClient())
+    store.save_account("+201000000001", "sess-old", 1, "h")
+    store.set("active_phone", "+201000000001")
+    store.set("account_name", "القديم")
+    app.save_chat(OWNER, "source", "src", "شات المصدر")
+    app.save_chat(OWNER, "dest", "dst", "شات الهدف")
+    store.set("job", {"source": "src", "dest": "dst", "added": 12, "processed": [1, 2], "status": "restricted"})
+    app.clients[OWNER] = FakeClient()
+
+    await cb(app, "addnum")
+    assert "تغيير الرقم" in str(api.sent[-1]["markup"]), api.last()
+    await cb(app, "swapnum")
+    assert "الرقم الجديد" in api.last()
+    await msg(app, "+201000000002")
+    await msg(app, "12345")
+    last = api.last()
+    assert "الرقم اتغير" in last, last
+    assert "12" in last and "الشاتين محفوظين" in last, last
+    assert "+201000000001" not in store.accounts, store.accounts
+    assert "+201000000002" in store.accounts, store.accounts
+    assert store.get("active_phone") == "+201000000002"
+    assert app.saved_chat(OWNER, "source")["ref"] == "src"
+    assert app.saved_chat(OWNER, "dest")["ref"] == "dst"
+    assert store.get("job")["added"] == 12
+    print("PASS 11: تغيير الرقم — القديم اتمسح، الشاتين والنقل فضلوا زي ما هما")
+
+
+async def t_stale_callback():
+    """دوسة قديمة: تيليجرام بيرفض answerCallbackQuery، بس الفعل لازم يتنفّذ."""
+    app, api, store = make_app(lambda: FakeClient())
+    api.answer_ok = False
+    await cb(app, "stop")
+    assert "مفيش نقل شغال" in api.last(), api.last()
+
+    api.answer_ok = False
+    await cb(app, "dev")
+    assert "@Mr_ll7ll" in api.last(), api.last()
+
+    app2, api2, _ = make_app(lambda: FakeClient())
+    api2.answer_ok = False
+    await cb(app2, "menu")
+    assert "ناقل الأعضاء" in api2.last(), api2.last()
+    print("PASS 12: دوسة قديمة/مرفوضة — الفعل اتنفّذ ورد برسالة عادية")
+
+
+async def t_dev_and_channel():
+    app, api, _ = make_app(lambda: FakeClient())
+    await cb(app, "dev")
+    assert "@Mr_ll7ll" in api.last()
+    await cb(app, "channel")
+    assert "t.me/updates" in api.last()
+    print("PASS 9: أزرار المطور وقناة التحديثات")
+
+
+async def main():
+    await t_menu()
+    await t_add_number_ok_no_2fa()
+    await t_add_number_2fa()
+    await t_restricted_number_known()
+    await t_restricted_number_unknown()
+    await t_start_without_number()
+    await t_run_live_message()
+    await t_restricted_during_run()
+    await t_saved_chats()
+    await t_swap_number()
+    await t_stale_callback()
+    await t_dev_and_channel()
+    print("\nكل الاختبارات عدّت ✅")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
