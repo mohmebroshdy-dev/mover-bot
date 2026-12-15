@@ -1,0 +1,59 @@
+name: mover-bot
+
+on:
+  schedule:
+    - cron: "0 */5 * * *"   # كل 5 ساعات؛ الدورة الواحدة بتشتغل 5 ساعات ونص
+  workflow_dispatch:
+
+concurrency:
+  group: mover-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      API_ID: ${{ secrets.API_ID }}
+      API_HASH: ${{ secrets.API_HASH }}
+      OWNER_ID: ${{ secrets.OWNER_ID }}
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+      DEV_USERNAME: Mr_ll7ll
+      DATA_DIR: ./data
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore previous state
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: bot.yml
+          name: state
+          path: restore
+          search_artifacts: true
+          if_no_artifact_found: ignore
+
+      - name: Decrypt state
+        run: bash scripts/state.sh restore
+
+      - name: Run bot
+        run: timeout --signal=INT 19800 python3 mover_bot.py || true
+
+      - name: Save state
+        if: always()
+        run: bash scripts/state.sh save
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: state
+          path: state.enc
+          if-no-files-found: ignore
+          retention-days: 30
