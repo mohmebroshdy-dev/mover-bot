@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Awaitable, Callable, Optional
 
 from telethon import TelegramClient, errors, functions, utils
-from telethon.tl.functions.auth import ResendCodeRequest
+from telethon.tl.functions.auth import ReportMissingCodeRequest, ResendCodeRequest
 from telethon.sessions import StringSession
 from telethon.tl.types import Chat, ChatInviteAlready, UserStatusOnline
 
@@ -340,6 +340,7 @@ class Pending:
     hash: str
     created: float = field(default_factory=time.time)
     step: str = "code"
+    route: str = "app"
 
 
 class MoverError(Exception):
@@ -600,6 +601,26 @@ class Mover:
 # --------------------------------------------------------------------------
 
 
+ROUTE_LABELS = {
+    "app": "كود في التطبيق",
+    "sms": "رسالة SMS",
+    "call": "مكالمة",
+    "other": "طريقة تانية",
+}
+
+
+def route_of(sent) -> str:
+    """تيليجرام هو اللي بيختار الطريقة — إحنا بنقراها ونعرضها."""
+    kind = type(getattr(sent, "type", None)).__name__
+    if kind == "SentCodeTypeApp":
+        return "app"
+    if kind == "SentCodeTypeSms":
+        return "sms"
+    if kind in ("SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
+        return "call"
+    return "other"
+
+
 def human_duration(seconds: int) -> str:
     seconds = int(max(0, seconds))
     if seconds < 60:
@@ -768,13 +789,19 @@ class App:
             mins = int((time.time() - item.created) // 60)
             age = "دلوقتي" if mins < 1 else f"من {mins} دقيقة"
             state = "مستني الباسورد" if item.step == "2fa" else "مستني الكود"
-            lines.append(f"📱 <code>{html.escape(item.phone)}</code> — {state} ({age})")
+            route = ROUTE_LABELS.get(item.route, ROUTE_LABELS["other"])
+            lines.append(f"📱 <code>{html.escape(item.phone)}</code> — {state} ({age}) · {route}")
         body = "\n".join(lines)
         body += "\n\nالكود اللي يوصلك ابعته هنا وأنا أعرف هو لمين، أو دوس على الرقم الأول."
         rows = []
         for i, item in enumerate(items):
-            rows.append([(f"📱 {item.phone}", f"pick:{i}")])
-            rows.append([("ابعت الكود تاني", f"rs:{i}"), ("امسح الرقم", f"dr:{i}")])
+            route = ROUTE_LABELS.get(item.route, ROUTE_LABELS["other"])
+            rows.append([(f"📱 {item.phone} · {route}", f"pick:{i}")])
+            rows.append([
+                ("ابعت تاني", f"rs:{i}"),
+                ("الكود موصلش", f"miss:{i}"),
+                ("امسح", f"dr:{i}"),
+            ])
         rows.append([("أضف رقم", "addnum")])
         rows.append([("المنيو", "menu")])
         text = screen("أرقام مستنية", (note + "\n\n" if note else "") + body)
@@ -854,14 +881,23 @@ class App:
             note += f"\nاتخطى {len(skipped)} (مضاف قبل كده أو مش مقبول)."
         await self.show_pending(chat_id, note)
 
-    async def send_code(self, chat_id: int, phone: str, resend: bool = False, quiet: bool = False) -> None:
+    async def send_code(self, chat_id: int, phone: str, resend: bool = False,
+                        quiet: bool = False) -> None:
         st = self.state(chat_id)
         existing = self.find_pending(chat_id, phone)
         try:
             if existing:
-                await existing.client(ResendCodeRequest(phone_number=phone, phone_code_hash=existing.hash))
-                await self.show_pending(chat_id, f"اتبعت كود جديد على <code>{html.escape(phone)}</code>.")
+                sent = await existing.client(ResendCodeRequest(phone_number=phone, phone_code_hash=existing.hash))
+                if getattr(sent, "phone_code_hash", None):
+                    existing.hash = sent.phone_code_hash
+                existing.route = route_of(sent)
+                await self.show_pending(
+                    chat_id,
+                    f"اتبعت تاني على <code>{html.escape(phone)}</code> — الطريق: "
+                    f"<b>{ROUTE_LABELS.get(existing.route, ROUTE_LABELS['other'])}</b>.",
+                )
                 return
+
             client = await self.new_client()
             sent = await client.send_code_request(phone)
         except errors.FloodWaitError as exc:
@@ -877,10 +913,16 @@ class App:
             await self.api.send(chat_id, f"مش عارف أبعت الكود: <code>{html.escape(str(exc))}</code>")
             return
 
-        self.pendings(chat_id).append(Pending(phone=phone, client=client, hash=sent.phone_code_hash))
+        route = route_of(sent)
+        self.pendings(chat_id).append(
+            Pending(phone=phone, client=client, hash=sent.phone_code_hash, route=route)
+        )
         st["step"] = "code"
         if not quiet:
-            await self.show_pending(chat_id, NUMBER_OK)
+            await self.show_pending(
+                chat_id,
+                f"{NUMBER_OK}\n\nالطريق: <b>{ROUTE_LABELS.get(route, ROUTE_LABELS['other'])}</b>.",
+            )
 
     async def submit_code(self, chat_id: int, code: str) -> None:
         st = self.state(chat_id)
@@ -1241,7 +1283,7 @@ class App:
             return
 
         st = self.state(chat_id)
-        if data.startswith(("pick:", "rs:", "dr:")):
+        if data.startswith(("pick:", "rs:", "dr:", "miss:")):
             kind, _, idx = data.partition(":")
             items = self.pendings(chat_id)
             try:
@@ -1260,6 +1302,19 @@ class App:
                     )
             elif kind == "rs":
                 await self.send_code(chat_id, item.phone, resend=True)
+            elif kind == "miss":
+                try:
+                    await item.client(
+                        ReportMissingCodeRequest(
+                            phone_number=item.phone, phone_code_hash=item.hash, mnc=""
+                        )
+                    )
+                    note = (f"بلّغت تيليجرام إن كود <code>{html.escape(item.phone)}</code> موصلش. "
+                            "دوس «ابعت تاني» — ساعات المرة اللي بعدها بتيجي SMS أو مكالمة.")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("report missing code failed: %s", exc)
+                    note = "تيليجرام رفض البلاغ دلوقتي. جرب «ابعت تاني»."
+                await self.show_pending(chat_id, note)
             else:
                 try:
                     await item.client.disconnect()
