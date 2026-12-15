@@ -551,6 +551,62 @@ async def t_live_paste():
     print("PASS 16: اللصقة الحقيقية (10 أرقام) من المنيو طلبت كود لكل واحد")
 
 
+async def t_reasons():
+    """أسباب الفشل بتتعدّ وتتعرض، وChatWriteForbidden بيوقف النقل زي PeerFlood."""
+    src = [user(1, "أ"), user(2, "ب"), user(3, "ج")]
+
+    async def fake_add(client, d, u):
+        if u.id == 1:
+            raise errors.UserPrivacyRestrictedError(request=None)
+        if u.id == 2:
+            raise errors.UserNotMutualContactError(request=None)
+        raise errors.ChatWriteForbiddenError(request=None)
+
+    mb.add_member = fake_add
+    client = FakeClient(members=src)
+    app, api, store = make_app(lambda: client)
+
+    async def resolve(cl, ref):
+        return Channel(id=1 if "src" in ref else 2, title=ref, photo=None, date=None, megagroup=True)
+
+    async def participants(cl, entity):
+        return [] if entity.id == 2 else src
+
+    mb.resolve_chat = resolve
+    mb.all_participants = participants
+    app.clients[OWNER] = client
+    app.save_chat(OWNER, "source", "src", "شات المصدر")
+    app.save_chat(OWNER, "dest", "dst", "شات الهدف")
+    app.state(OWNER).update({"step": "confirm", "phone": "+2010555"})
+    await cb(app, "go")
+    await asyncio.sleep(0.3)
+
+    last = api.edited[-1]["text"]
+    assert "الرقم ده متقيد إضافة يا معلم" in last, last
+    assert "خصوصية مقفولة 1" in last, last
+    assert "مش جهة اتصال 1" in last, last
+    assert store.get("restricted:+2010555") is not None
+
+    # والملخص العادي (من غير تقيد) بيعرض الأسباب
+    src2 = [user(5, "س"), user(6, "ص")]
+
+    async def fake_add2(client, d, u):
+        raise errors.UserPrivacyRestrictedError(request=None)
+
+    mb.add_member = fake_add2
+    client2 = FakeClient(members=src2)
+    app2, api2, store2 = make_app(lambda: client2)
+    app2.clients[OWNER] = client2
+    app2.save_chat(OWNER, "source", "src", "شات")
+    app2.save_chat(OWNER, "dest", "dst", "شات")
+    app2.state(OWNER).update({"step": "confirm", "phone": "+2010777"})
+    await cb(app2, "go")
+    await asyncio.sleep(0.3)
+    final = api2.edited[-1]["text"]
+    assert "خلصت" in final and "فشل 2" in final and "خصوصية مقفولة 2" in final, final
+    print("PASS 21: أسباب الفشل معدودة ومعروضة، وChatWriteForbidden بيوقف ويطلب رقم جديد")
+
+
 async def t_stale_callback():
     """دوسة قديمة: تيليجرام بيرفض answerCallbackQuery، بس الفعل لازم يتنفّذ."""
     app, api, store = make_app(lambda: FakeClient())
@@ -597,6 +653,7 @@ async def main():
     await t_every_button()
     await t_code_in_text()
     await t_routes()
+    await t_reasons()
     await t_stale_callback()
     await t_dev_and_channel()
     print("\nكل الاختبارات عدّت ✅")
