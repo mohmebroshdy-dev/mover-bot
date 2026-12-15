@@ -402,7 +402,7 @@ async def t_multi_pending():
     assert "فاضل أرقام تانية" in api.last(), api.last()
 
     await cb(app, "rs:0")
-    assert "اتبعت تاني" in api.last() and "SMS" in api.last(), api.last()
+    assert "اتبعت على" in api.last() and "SMS" in api.last(), api.last()
 
     await cb(app, "dr:0")
     assert len(app.pendings(OWNER)) == 0
@@ -454,6 +454,17 @@ async def t_bulk_codes():
     await msg(app, "88888\n77777")
     assert "الأكواد كلها غلط، مفيش ولا رقم فتح" in api.last(), api.last()
     print("PASS 15: لصقة أكواد — اتنين فتحوا، واحد اترفض، وملخص واضح؛ وكلها غلط ليها رسالة")
+
+
+async def t_code_in_text():
+    """كود جاي من واتساب أو منسوخ مع كلام حواليه."""
+    app, api, store = make_app(lambda: FakeClient())
+    await cb(app, "addnum")
+    await msg(app, "+201000000001")
+    await msg(app, "كود تيليجرام بتاعك: 12345 (صالح 5 دقايق)")
+    assert len(app.pendings(OWNER)) == 0, app.pendings(OWNER)
+    assert store.account("+201000000001") is not None
+    print("PASS 18: كود جوه كلام (زي رسالة واتساب) اتقري صح")
 
 
 async def t_routes():
@@ -539,6 +550,7 @@ async def main():
     await t_paste_and_match()
     await t_bulk_codes()
     await t_live_paste()
+    await t_code_in_text()
     await t_routes()
     await t_stale_callback()
     await t_dev_and_channel()
