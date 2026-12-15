@@ -438,15 +438,24 @@ def rank_sort_key(user):
     return (rank_bucket(user), -stamp)
 
 
-async def add_member(client: TelegramClient, dest, user) -> None:
+async def add_member(client: TelegramClient, dest, user):
+    """None لو اتضاف فعلاً، أو سبب رفض تيليجرام الصامت (missing_invitees)."""
     if isinstance(dest, Chat):
-        await client(
-            functions.messages.AddChatUserRequest(
-                chat_id=dest.id, user_id=user, fwd_limit=0
-            )
+        result = await client(
+            functions.messages.AddChatUserRequest(chat_id=dest.id, user_id=user, fwd_limit=0)
         )
     else:
-        await client(functions.channels.InviteToChannelRequest(channel=dest, users=[user]))
+        result = await client(functions.channels.InviteToChannelRequest(channel=dest, users=[user]))
+
+    missing = getattr(result, "missing_invitees", None) or []
+    for entry in missing:
+        if getattr(entry, "user_id", None) == user.id:
+            if getattr(entry, "premium_would_allow_invite", False):
+                return "premium_would_allow_invite"
+            if getattr(entry, "premium_required_for_pm", False):
+                return "premium_required_for_pm"
+            return "missing_invitees"
+    return None
 
 
 SOFT_ERRORS = (
@@ -543,6 +552,8 @@ class Mover:
             buckets[rank_bucket(person)] += 1
         self.buckets = buckets
         people.sort(key=rank_sort_key)
+        self.dest_entity = dest
+        self.dest_before = dest_ids
         log.info("source has %s members, buckets=%s", len(people), buckets)
 
         processed = set(job.processed)
@@ -562,7 +573,7 @@ class Mover:
 
                 name = utils.get_display_name(user) or str(user.id)
                 try:
-                    await add_member(self.client, dest, user)
+                    refusal = await add_member(self.client, dest, user)
                 except errors.PeerFloodError:
                     job.status = "restricted"
                     self._persist()
@@ -576,7 +587,7 @@ class Mover:
                         await self.hooks.on_wait(exc.seconds)
                     await asyncio.sleep(exc.seconds + 2)
                     try:
-                        await add_member(self.client, dest, user)
+                        refusal = await add_member(self.client, dest, user)
                     except Exception:  # noqa: BLE001
                         job.failed += 1
                         processed.add(user.id)
@@ -606,6 +617,15 @@ class Mover:
                     log.warning("add failed: %s", name)
                     job.failed += 1
                     job.reasons[name] = job.reasons.get(name, 0) + 1
+                    processed.add(user.id)
+                    self._persist()
+                    if self.hooks.on_progress:
+                        await self.hooks.on_progress(self.snapshot(added_this_run))
+                    continue
+
+                if refusal:
+                    job.failed += 1
+                    job.reasons[refusal] = job.reasons.get(refusal, 0) + 1
                     processed.add(user.id)
                     self._persist()
                     if self.hooks.on_progress:
@@ -643,6 +663,11 @@ class Mover:
 
         return job
 
+    async def landed(self, dest, before_ids) -> int:
+        """عدد اللي دخل الشات فعلاً — الحقيقة من تيليجرام نفسه."""
+        after = {u.id for u in await all_participants(self.client, dest)}
+        return len(after - before_ids)
+
     def snapshot(self, added_this_run: int) -> dict:
         return {
             "added_run": added_this_run,
@@ -674,6 +699,9 @@ REASON_LABELS = {
     "UserDeactivatedBanError": "حساب موقوف",
     "FloodWaitError": "استنى (FloodWait)",
     "PeerFloodError": "الرقم متقيد (PeerFlood)",
+    "missing_invitees": "تيليجرام رفضه بصمت",
+    "premium_would_allow_invite": "محتاج حساب بريميوم",
+    "premium_required_for_pm": "محتاج بريميوم للرسايل",
 }
 
 
@@ -1328,11 +1356,20 @@ class App:
 
         return Hooks(on_added=on_added, on_progress=on_progress, on_wait=on_wait)
 
+    async def _landed(self, mover: Mover):
+        try:
+            return await mover.landed(mover.dest_entity, mover.dest_before)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("landed check failed: %s", type(exc).__name__)
+            return None
+
     async def _run_job(self, chat_id: int, mover: Mover) -> None:
         try:
             await mover.run()
         except Restricted as exc:
-            await self.on_restricted(chat_id, exc)
+            landed = await self._landed(mover)
+            log.info("job stopped: restricted added=%s landed=%s", mover.job.added, landed)
+            await self.on_restricted(chat_id, exc, landed)
         except MoverError as exc:
             await self.update_progress(chat_id, header="<b>وقفت</b>", extra=f"\n\n{exc}", markup=MAIN_KB)
             self.state(chat_id)["step"] = "idle"
@@ -1351,32 +1388,38 @@ class App:
             self.state(chat_id)["step"] = "idle"
         else:
             job = mover.job
-            await self.update_progress(
-                chat_id,
-                header="<b>خلصت</b>",
-                extra=(
-                    f"\n\nضفت <b>{job.added}</b> · متخطّى {job.skipped} "
-                    f"· فشل {job.failed}"
-                    + (("\n" + " · ".join(f"{reason_label(n)} {c}" for n, c in
-                                          sorted(job.reasons.items(), key=lambda kv: -kv[1])))
-                       if job.reasons else "")
-                ),
-                markup=MAIN_KB,
-            )
+            landed = await self._landed(mover)
+            log.info("job done: added=%s landed=%s skipped=%s failed=%s reasons=%s",
+                     job.added, landed, job.skipped, job.failed, job.reasons)
+            extra = f"\n\nضفت <b>{job.added}</b>"
+            if landed is not None:
+                extra += f" · وصلوا فعلاً <b>{landed}</b>"
+            extra += f" · متخطّى {job.skipped} · فشل {job.failed}"
+            if job.reasons:
+                extra += "\n" + " · ".join(
+                    f"{reason_label(n)} {c}" for n, c in sorted(job.reasons.items(), key=lambda kv: -kv[1])
+                )
+            if landed is not None and landed < job.added:
+                extra += "\nتيليجرام قبل الطلب ورفض الباقي من غير ما يقول."
+            await self.update_progress(chat_id, header="<b>خلصت</b>", extra=extra, markup=MAIN_KB)
             self.state(chat_id)["step"] = "idle"
             self.store.delete("job")
         finally:
             self.jobs.pop(chat_id, None)
 
-    async def on_restricted(self, chat_id: int, exc: Restricted) -> None:
+    async def on_restricted(self, chat_id: int, exc: Restricted, landed=None) -> None:
         st = self.state(chat_id)
         phone = st.get("phone", "")
         self.mark_restricted(phone, getattr(exc, "seconds", 0) or 0)
         seconds = getattr(exc, "seconds", 0) or 0
-        if seconds:
-            extra = f"\n⏳ تيليجرام قال استنى <b>{human_duration(seconds)}</b>."
+        if landed is not None:
+            extra = f"\nاللي وصل فعلاً للشات: <b>{landed}</b>."
         else:
-            extra = "\nاستنى لحد ما يتفك (تيليجرام مش بيقول المدة)، أو كمّل برقم تاني."
+            extra = ""
+        if seconds:
+            extra += f"\n⏳ تيليجرام قال استنى <b>{human_duration(seconds)}</b>."
+        else:
+            extra += "\nاستنى لحد ما يتفك (تيليجرام مش بيقول المدة)، أو كمّل برقم تاني."
         await self.update_progress(
             chat_id,
             header="<b>الرقم ده متقيد إضافة يا معلم</b>",
