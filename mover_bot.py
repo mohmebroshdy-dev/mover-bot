@@ -549,7 +549,7 @@ class Mover:
                     self._persist()
                     raise MoverError("الحساب مش أدمن في شات الهدف، فمش قادر يضيف.") from exc
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("add %s failed: %s", user.id, exc)
+                    log.warning("add failed: %s", type(exc).__name__)
                     job.failed += 1
                     processed.add(user.id)
                     self._persist()
@@ -988,7 +988,7 @@ class App:
                 )
                 return
             except Exception as exc:  # noqa: BLE001
-                log.warning("sign_in failed for %s: %s", item.phone, exc)
+                log.warning("sign_in failed: %s", type(exc).__name__)
                 tried_wrong += 1
                 continue
             await self.finish_login(chat_id, item)
@@ -1036,7 +1036,7 @@ class App:
                     await self.show_pending(chat_id, note)
                     return
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("bulk sign_in %s: %s", item.phone, exc)
+                    log.warning("bulk sign_in failed: %s", type(exc).__name__)
                     continue
                 matched = item
                 break
@@ -1428,7 +1428,7 @@ class App:
         if self.owner is None:
             self.owner = user_id
             self.store.set("owner", user_id)
-            log.info("owner claimed: %s", user_id)
+            log.info("owner claimed")
         return user_id == self.owner
 
     async def on_message(self, msg: dict) -> None:
