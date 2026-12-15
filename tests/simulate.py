@@ -165,14 +165,14 @@ async def t_add_number_ok_no_2fa():
     await cb(app, "addnum")
     assert api.last() == mb.ASK_PHONE and "اكتب رقمك" in api.last()
     await msg(app, "01012345678")
-    assert "كود البلد" in api.last(), api.last()
+    assert "بصيغة دولية" in api.last(), api.last()
     await msg(app, "+201012345678")
     assert "سليم يا معلم" in api.last(), api.last()
-    assert "الكود" in api.last()
+    assert "أرقام مستنية" in api.last()
     await msg(app, "12345")
     joined = "\n".join(m["text"] for m in api.sent)
-    assert "الباسورد" not in joined, "مفيش 2FA مفيش رسالة باسورد"
-    assert "الرقم جاهز" in api.last()
+    assert mb.ASK_PASSWORD not in joined, "مفيش 2FA مفيش رسالة باسورد"
+    assert "دخل ✅" in api.last()
     assert "+201012345678" in store.accounts, store.accounts
     print("PASS 2: رقم سليم → كود → من غير 2FA مفيش رسالة باسورد")
 
@@ -182,9 +182,9 @@ async def t_add_number_2fa():
     await cb(app, "addnum")
     await msg(app, "+201012345678")
     await msg(app, "12345")
-    assert "باسورد" in api.last(), api.last()
+    assert api.last() == mb.ASK_PASSWORD, api.last()
     await msg(app, "mypass")
-    assert "الرقم جاهز" in api.last()
+    assert "دخل ✅" in api.last()
     print("PASS 3: حساب فيه 2FA → رسالة باسورد لوحدها → بعدها جاهز")
 
 
@@ -360,6 +360,42 @@ async def t_swap_number():
     print("PASS 11: تغيير الرقم — القديم اتمسح، الشاتين والنقل فضلوا زي ما هما")
 
 
+async def t_multi_pending():
+    made = []
+
+    def factory():
+        c = FakeClient()
+        made.append(c)
+        return c
+
+    app, api, store = make_app(factory)
+    await cb(app, "addnum")
+    await msg(app, "+201000000001")
+    assert "أرقام مستنية" in api.last() and "+201000000001" in api.last(), api.last()
+
+    await msg(app, "+201000000002")
+    assert "+201000000001" in api.last() and "+201000000002" in api.last(), api.last()
+    assert len(app.pendings(OWNER)) == 2, app.pendings(OWNER)
+
+    await msg(app, "54321")
+    assert "الكود ده لمين" in api.last(), api.last()
+    assert str(api.sent[-1]["markup"]).count("pick:") == 2
+
+    await cb(app, "pick:1")
+    assert len(app.pendings(OWNER)) == 1, app.pendings(OWNER)
+    assert app.pendings(OWNER)[0].phone == "+201000000001"
+    assert store.account("+201000000002") is not None
+    assert "فاضل أرقام تانية" in api.last(), api.last()
+
+    await cb(app, "rs:0")
+    assert "كود جديد" in api.last(), api.last()
+
+    await cb(app, "dr:0")
+    assert len(app.pendings(OWNER)) == 0
+    assert "مسحت الرقم" in api.last()
+    print("PASS 13: أكتر من رقم مستني — قائمة، اختيار، إعادة إرسال كود، ومسح رقم")
+
+
 async def t_stale_callback():
     """دوسة قديمة: تيليجرام بيرفض answerCallbackQuery، بس الفعل لازم يتنفّذ."""
     app, api, store = make_app(lambda: FakeClient())
@@ -398,6 +434,7 @@ async def main():
     await t_restricted_during_run()
     await t_saved_chats()
     await t_swap_number()
+    await t_multi_pending()
     await t_stale_callback()
     await t_dev_and_channel()
     print("\nكل الاختبارات عدّت ✅")
