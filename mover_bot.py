@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Awaitable, Callable, Optional
 
 from telethon import TelegramClient, errors, functions, utils
+from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.sessions import StringSession
 from telethon.tl.types import Chat, ChatInviteAlready, UserStatusOnline
 
@@ -328,6 +329,17 @@ class BotAPI:
 # --------------------------------------------------------------------------
 # محرّك النقل
 # --------------------------------------------------------------------------
+
+
+@dataclass
+class Pending:
+    """رقم مستني كود أو باسورد، مستقل عن باقي الأرقام."""
+
+    phone: str
+    client: Any
+    hash: str
+    created: float = field(default_factory=time.time)
+    step: str = "code"
 
 
 class MoverError(Exception):
@@ -625,6 +637,7 @@ class App:
         self.jobs: dict[int, asyncio.Task] = {}
         self.progress_msgs: dict[int, int] = {}
         self.log_lines: dict[int, list[str]] = {}
+        self.pending: dict[int, list] = {}
         self.last_stats: dict[int, dict] = {}
 
     # ---------------- أدوات ----------------
@@ -734,18 +747,58 @@ class App:
             return
         self.store.set(f"restricted:{phone}", {"at": time.time(), "seconds": int(seconds or 0)})
 
+    # ---------------- الأرقام المستنية (أكثر من رقم في نفس الوقت) ----------------
+
+    def pendings(self, chat_id: int) -> list:
+        return self.pending.setdefault(chat_id, [])
+
+    def find_pending(self, chat_id: int, phone: str):
+        for item in self.pendings(chat_id):
+            if item.phone == phone:
+                return item
+        return None
+
+    def pending_screen(self, chat_id: int, note: str = ""):
+        items = self.pendings(chat_id)
+        if not items:
+            body = (note + "\n\n" if note else "") + "اضغط «أضف رقم» وابعت الرقم."
+            return screen("مفيش أرقام مستنية", body), MAIN_KB
+        lines = []
+        for item in items:
+            mins = int((time.time() - item.created) // 60)
+            age = "دلوقتي" if mins < 1 else f"من {mins} دقيقة"
+            state = "مستني الباسورد" if item.step == "2fa" else "مستني الكود"
+            lines.append(f"📱 <code>{html.escape(item.phone)}</code> — {state} ({age})")
+        body = "\n".join(lines)
+        body += "\n\nالكود اللي يوصلك ابعته هنا وأنا أعرف هو لمين، أو دوس على الرقم الأول."
+        rows = []
+        for i, item in enumerate(items):
+            rows.append([(f"📱 {item.phone}", f"pick:{i}")])
+            rows.append([("ابعت الكود تاني", f"rs:{i}"), ("امسح الرقم", f"dr:{i}")])
+        rows.append([("أضف رقم", "addnum")])
+        rows.append([("المنيو", "menu")])
+        text = screen("أرقام مستنية", (note + "\n\n" if note else "") + body)
+        return text, kb(*rows)
+
+    async def show_pending(self, chat_id: int, note: str = "") -> None:
+        text, markup = self.pending_screen(chat_id, note)
+        await self.api.send(chat_id, text, markup)
+
     async def add_number(self, chat_id: int, phone: str) -> None:
         st = self.state(chat_id)
         if st.get("replace_account"):
             st["old_phone"] = self.store.get("active_phone") or ""
-        st.update(step="phone", phone=phone)
+        st["step"] = "code"
+        st.pop("picked", None)
+
+        if self.find_pending(chat_id, phone):
+            await self.show_pending(chat_id, f"الرقم <code>{html.escape(phone)}</code> مستني بالفعل.")
+            return
 
         restricted = self.restriction_of(phone)
         if restricted and restricted["left"] > 0 and not st.pop("force_code", False):
-            if restricted["known"]:
-                extra = f"\n⏳ فاضل <b>{human_duration(restricted['left'])}</b>."
-            else:
-                extra = "\nاستنى لحد ما يتفك."
+            extra = (f"\n⏳ فاضل <b>{human_duration(restricted['left'])}</b>." if restricted["known"]
+                     else "\nاستنى لحد ما يتفك.")
             await self.api.send(chat_id, NUMBER_RESTRICTED + extra, RETRY_KB)
             return
         st.pop("force_code", None)
@@ -755,18 +808,17 @@ class App:
             try:
                 client = await self.new_client(acct["session"])
                 if await client.is_user_authorized():
-                    self.clients[chat_id] = client
                     me = await client.get_me()
+                    self.clients[chat_id] = client
                     st["me"] = utils.get_display_name(me)
                     self.store.set("account_name", st["me"])
+                    self.store.set("active_phone", phone)
                     st["step"] = "idle"
                     await self.api.send(
                         chat_id,
-                        screen(
-                            "الرقم جاهز",
-                            f"الرقم ده سليم يا معلم ومسجل عندي بالفعل: <b>{html.escape(st['me'] or phone)}</b>\n"
-                            "اضغط «ابدأ النقل» وقت ما تحب.",
-                        ),
+                        screen("الرقم جاهز",
+                               f"الرقم ده سليم يا معلم ومسجل عندي بالفعل: <b>{html.escape(st['me'] or phone)}</b>\n"
+                               "اضغط «ابدأ النقل» وقت ما تحب."),
                         MAIN_KB,
                     )
                     return
@@ -775,6 +827,7 @@ class App:
 
         if not self.api_creds():
             st["step"] = "api_id"
+            st["pending_phone"] = phone
             await self.api.send(
                 chat_id,
                 "محتاج مرة واحدة بس بيانات التطبيق من my.telegram.org:\nابعت <b>api_id</b> (أرقام).",
@@ -783,9 +836,14 @@ class App:
 
         await self.send_code(chat_id, phone)
 
-    async def send_code(self, chat_id: int, phone: str) -> None:
+    async def send_code(self, chat_id: int, phone: str, resend: bool = False) -> None:
         st = self.state(chat_id)
+        existing = self.find_pending(chat_id, phone)
         try:
+            if existing:
+                await existing.client(ResendCodeRequest(phone_number=phone, phone_code_hash=existing.hash))
+                await self.show_pending(chat_id, f"اتبعت كود جديد على <code>{html.escape(phone)}</code>.")
+                return
             client = await self.new_client()
             sent = await client.send_code_request(phone)
         except errors.FloodWaitError as exc:
@@ -800,67 +858,95 @@ class App:
             log.warning("send_code failed: %s", exc)
             await self.api.send(chat_id, f"مش عارف أبعت الكود: <code>{html.escape(str(exc))}</code>")
             return
-        self.clients[chat_id] = client
-        st.update(step="code", phone=phone, phone_code_hash=sent.phone_code_hash)
-        await self.api.send(chat_id, NUMBER_OK)
+
+        self.pendings(chat_id).append(Pending(phone=phone, client=client, hash=sent.phone_code_hash))
+        st["step"] = "code"
+        await self.show_pending(chat_id, NUMBER_OK)
 
     async def submit_code(self, chat_id: int, code: str) -> None:
         st = self.state(chat_id)
-        client = self.clients.get(chat_id)
-        if not client:
+        items = self.pendings(chat_id)
+        if not items:
             st["step"] = "phone"
-            await self.api.send(chat_id, ASK_PHONE)
+            await self.api.send(chat_id, ASK_PHONE, ASK_PHONE_KB)
             return
+
+        target = None
+        picked = st.get("picked")
+        if picked:
+            target = self.find_pending(chat_id, picked)
+        elif len(items) == 1:
+            target = items[0]
+        if target is None:
+            st["code_pending"] = code
+            st["step"] = "pick"
+            rows = [[(f"📱 {item.phone}", f"pick:{n}")] for n, item in enumerate(items)]
+            await self.api.send(
+                chat_id,
+                screen("الكود ده لمين؟", "عندك أكتر من رقم مستني. دوس على الرقم اللي وصله الكود."),
+                kb(*rows),
+            )
+            return
+
         try:
-            await client.sign_in(phone=st["phone"], code=code, phone_code_hash=st.get("phone_code_hash"))
+            await target.client.sign_in(phone=target.phone, code=code, phone_code_hash=target.hash)
         except errors.SessionPasswordNeededError:
+            target.step = "2fa"
+            st["picked"] = target.phone
             st["step"] = "2fa"
             await self.api.send(chat_id, ASK_PASSWORD)
             return
         except errors.PhoneCodeInvalidError:
-            await self.api.send(chat_id, "الكود غلط. ابعت الكود الصح.")
+            await self.show_pending(chat_id, "الكود غلط. جرب تاني أو اضغط «ابعت الكود تاني».")
             return
         except errors.PhoneCodeExpiredError:
-            st["step"] = "phone"
-            await self.api.send(chat_id, "الكود انتهت صلاحيته. ابعت الرقم تاني.")
+            await self.show_pending(chat_id, "الكود انتهى. اضغط «ابعت الكود تاني».")
             return
-        await self.after_login(chat_id)
+        await self.finish_login(chat_id, target)
 
     async def submit_password(self, chat_id: int, password: str) -> None:
-        client = self.clients.get(chat_id)
-        if not client:
-            self.state(chat_id)["step"] = "phone"
-            await self.api.send(chat_id, ASK_PHONE)
+        st = self.state(chat_id)
+        target = self.find_pending(chat_id, st.get("picked", ""))
+        if not target:
+            st["step"] = "code"
+            await self.show_pending(chat_id, "مفيش رقم مستني باسورد.")
             return
         try:
-            await client.sign_in(password=password)
+            await target.client.sign_in(password=password)
         except errors.PasswordHashInvalidError:
             await self.api.send(chat_id, "الباسورد غلط. جرب تاني.")
             return
-        await self.after_login(chat_id)
+        await self.finish_login(chat_id, target)
 
-    async def after_login(self, chat_id: int) -> None:
+    async def finish_login(self, chat_id: int, item) -> None:
         st = self.state(chat_id)
-        client = self.clients[chat_id]
+        client = item.client
         session = client.session.save()
         creds = self.api_creds() or (None, None)
-        self.store.save_account(st["phone"], session, creds[0], creds[1])
-        self.store.delete(f"restricted:{st['phone']}")
+        self.store.save_account(item.phone, session, creds[0], creds[1])
+        self.store.delete(f"restricted:{item.phone}")
         me = await client.get_me()
-        st["me"] = utils.get_display_name(me)
-        self.store.set("account_name", st["me"])
-        self.store.set("active_phone", st["phone"])
+        name = utils.get_display_name(me)
+        self.clients[chat_id] = client
+        st["me"] = name
+        st["phone"] = item.phone
+        st["step"] = "idle"
+        st.pop("picked", None)
+        st.pop("code_pending", None)
+        self.store.set("account_name", name)
+        self.store.set("active_phone", item.phone)
+        self.pendings(chat_id).remove(item)
+
         replaced = ""
         if st.pop("replace_account", False):
             old = st.pop("old_phone", "")
-            if old and old != st["phone"]:
+            if old and old != item.phone:
                 self.store.delete_account(old)
                 replaced = old
-        st["step"] = "idle"
 
         job = self.store.get("job") or {}
         if replaced:
-            note = f"الرقم اتغير من <code>{html.escape(replaced)}</code> لـ <code>{html.escape(st['phone'])}</code>.\n"
+            note = f"الرقم اتغير من <code>{html.escape(replaced)}</code> لـ <code>{html.escape(item.phone)}</code>.\n"
             if self.saved_chat(chat_id, "source") and self.saved_chat(chat_id, "dest"):
                 note += "الشاتين محفوظين زي ما هما.\n"
             if job.get("added"):
@@ -868,19 +954,16 @@ class App:
             await self.api.send(chat_id, screen("الرقم اتغير ✅", note), RESUME_KB)
             return
 
-        if st.pop("resume_after_login", False) and self.store.get("job"):
+        if st.pop("resume_after_login", False) and job:
             await self.api.send(chat_id, "الرقم جاهز ✅ هكمّل من نفس النقطة.")
             await self.resume_job(chat_id)
             return
 
-        await self.api.send(
-            chat_id,
-            screen(
-                "الرقم جاهز ✅",
-                f"دخلت على <b>{html.escape(st['me'] or '')}</b>\n\nاضغط «ابدأ النقل» وهسألك على الشاتين.",
-            ),
-            MAIN_KB,
-        )
+        note = f"الرقم <b>{html.escape(name or item.phone)}</b> دخل ✅"
+        if self.pendings(chat_id):
+            await self.show_pending(chat_id, note + "\nفاضل أرقام تانية مستنية الكود.")
+        else:
+            await self.send_welcome(chat_id, note)
 
     # ---------------- الشاتات ----------------
 
@@ -1068,6 +1151,35 @@ class App:
             return
 
         st = self.state(chat_id)
+        if data.startswith(("pick:", "rs:", "dr:")):
+            kind, _, idx = data.partition(":")
+            items = self.pendings(chat_id)
+            try:
+                item = items[int(idx)]
+            except (ValueError, IndexError):
+                return
+            if kind == "pick":
+                st["picked"] = item.phone
+                st["step"] = "2fa" if item.step == "2fa" else "code"
+                if st.get("code_pending"):
+                    await self.submit_code(chat_id, st.pop("code_pending"))
+                else:
+                    await self.api.send(
+                        chat_id,
+                        screen("الكود", f"ابعت الكود اللي وصلك على <code>{html.escape(item.phone)}</code>."),
+                    )
+            elif kind == "rs":
+                await self.send_code(chat_id, item.phone, resend=True)
+            else:
+                try:
+                    await item.client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                items.remove(item)
+                st.pop("picked", None)
+                await self.show_pending(chat_id, f"مسحت الرقم <code>{html.escape(item.phone)}</code>.")
+            return
+
         if data == "addnum":
             st["step"] = "phone"
             st.pop("replace_account", None)
@@ -1179,16 +1291,26 @@ class App:
         st = self.state(chat_id)
         step = st.get("step", "idle")
 
-        if step == "phone":
+        if step in ("phone", "code", "pick"):
+            digits = re.sub(r"\D", "", text)
             phone = normalize_phone(text)
-            if not phone:
-                await self.api.send(
-                    chat_id,
-                    "الرقم مش مفهوم. ابعته بكود البلد ومن غير الصفر اللي في الأول:\n"
-                    "<code>+201012345678</code>",
-                )
+            looks_like_phone = bool(phone) and (
+                text.strip().startswith(("+", "00")) or len(digits) >= 8
+            )
+            if looks_like_phone:
+                await self.add_number(chat_id, phone)
                 return
-            await self.add_number(chat_id, phone)
+            if digits and len(digits) <= 8:
+                await self.submit_code(chat_id, digits)
+                return
+            await self.api.send(
+                chat_id,
+                screen(
+                    "مش مفهوم",
+                    "ابعت الكود (أرقام) أو رقم جديد بصيغة دولية:\n<code>+201012345678</code>",
+                ),
+                MAIN_KB,
+            )
         elif step == "api_id":
             if not re.fullmatch(r"\d{3,12}", text):
                 await self.api.send(chat_id, "api_id أرقام بس.")
@@ -1199,9 +1321,7 @@ class App:
         elif step == "api_hash":
             self.store.set("api_id", st.pop("api_id_tmp", 0))
             self.store.set("api_hash", text)
-            await self.send_code(chat_id, st["phone"])
-        elif step == "code":
-            await self.submit_code(chat_id, re.sub(r"\s+", "", text))
+            await self.send_code(chat_id, st.pop("pending_phone", st.get("phone", "")))
         elif step == "2fa":
             await self.submit_password(chat_id, text)
         elif step == "source":
