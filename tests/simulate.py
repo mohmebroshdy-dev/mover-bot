@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mover_bot as mb
 from telethon import errors
 from telethon.tl.types import Channel, User, UserStatusOffline, UserStatusOnline
+from telethon.tl.types.auth import SentCodeTypeApp, SentCodeTypeSms
 
 ONLINE = UserStatusOnline(expires=None)
 OFFLINE = UserStatusOffline(was_online=None)
@@ -50,11 +51,12 @@ class FakeClient:
     async def is_user_authorized(self):
         return self.authorized
 
-    async def send_code_request(self, phone):
+    async def send_code_request(self, phone, force_sms=False):
         from types import SimpleNamespace
 
         self.phone = phone
-        return SimpleNamespace(phone_code_hash=self.code_hash)
+        self.force_sms = force_sms
+        return SimpleNamespace(phone_code_hash=self.code_hash, type=SentCodeTypeApp(length=5))
 
     async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
         if code is not None:
@@ -78,7 +80,9 @@ class FakeClient:
             yield m
 
     async def __call__(self, request):
-        return True
+        from types import SimpleNamespace
+
+        return SimpleNamespace(phone_code_hash=self.code_hash, type=SentCodeTypeSms(length=5))
 
 
 class FakeAPI:
@@ -398,7 +402,7 @@ async def t_multi_pending():
     assert "فاضل أرقام تانية" in api.last(), api.last()
 
     await cb(app, "rs:0")
-    assert "كود جديد" in api.last(), api.last()
+    assert "اتبعت تاني" in api.last() and "SMS" in api.last(), api.last()
 
     await cb(app, "dr:0")
     assert len(app.pendings(OWNER)) == 0
@@ -450,6 +454,31 @@ async def t_bulk_codes():
     await msg(app, "88888\n77777")
     assert "الأكواد كلها غلط، مفيش ولا رقم فتح" in api.last(), api.last()
     print("PASS 15: لصقة أكواد — اتنين فتحوا، واحد اترفض، وملخص واضح؛ وكلها غلط ليها رسالة")
+
+
+async def t_routes():
+    made = []
+
+    def factory():
+        c = FakeClient()
+        made.append(c)
+        return c
+
+    app, api, store = make_app(factory)
+    await cb(app, "addnum")
+    await msg(app, "+201000000001")
+    item = app.pendings(OWNER)[0]
+    assert item.route == "app", item.route
+    assert "كود في التطبيق" in api.last(), api.last()
+
+    await cb(app, "rs:0")
+    assert "SMS" in api.last(), api.last()
+    assert app.pendings(OWNER)[0].route == "sms"
+
+    await cb(app, "miss:0")
+    assert "موصلش" in api.last(), api.last()
+    assert "· رسالة SMS" in api.last(), api.last()
+    print("PASS 17: الطريق بتاع كل رقم ظاهر، إعادة الإرسال بتحدّثه، و«الكود موصلش» بيبلّغ تيليجرام")
 
 
 async def t_live_paste():
@@ -510,6 +539,7 @@ async def main():
     await t_paste_and_match()
     await t_bulk_codes()
     await t_live_paste()
+    await t_routes()
     await t_stale_callback()
     await t_dev_and_channel()
     print("\nكل الاختبارات عدّت ✅")
