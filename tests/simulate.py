@@ -34,11 +34,13 @@ class FakeSession:
 
 
 class FakeClient:
-    def __init__(self, members=None, needs_2fa=False, code_hash="hash", authorized=True):
+    def __init__(self, members=None, needs_2fa=False, code_hash="hash", authorized=True, expected_code="12345"):
         self.members = members or []
         self.needs_2fa = needs_2fa
         self.code_hash = code_hash
         self.authorized = authorized
+        self.expected_code = expected_code
+        self.phone = None
         self.session = FakeSession()
         self.dest_members = []
 
@@ -51,12 +53,19 @@ class FakeClient:
     async def send_code_request(self, phone):
         from types import SimpleNamespace
 
+        self.phone = phone
         return SimpleNamespace(phone_code_hash=self.code_hash)
 
     async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
-        if code is not None and self.needs_2fa:
-            raise errors.SessionPasswordNeededError(request=None)
+        if code is not None:
+            if code != self.expected_code:
+                raise errors.PhoneCodeInvalidError(request=None)
+            if self.needs_2fa:
+                raise errors.SessionPasswordNeededError(request=None)
         self.authorized = True
+
+    async def disconnect(self):
+        return None
 
     async def get_me(self):
         return User(id=1, first_name="بلاك")
@@ -165,7 +174,7 @@ async def t_add_number_ok_no_2fa():
     await cb(app, "addnum")
     assert api.last() == mb.ASK_PHONE and "اكتب رقمك" in api.last()
     await msg(app, "01012345678")
-    assert "بصيغة دولية" in api.last(), api.last()
+    assert "كود دولته" in api.last(), api.last()
     await msg(app, "+201012345678")
     assert "سليم يا معلم" in api.last(), api.last()
     assert "أرقام مستنية" in api.last()
@@ -377,11 +386,12 @@ async def t_multi_pending():
     assert "+201000000001" in api.last() and "+201000000002" in api.last(), api.last()
     assert len(app.pendings(OWNER)) == 2, app.pendings(OWNER)
 
-    await msg(app, "54321")
-    assert "الكود ده لمين" in api.last(), api.last()
+    await msg(app, "99999")   # كود مش مطابق لأي رقم
+    assert "مش مطابق" in api.last(), api.last()
     assert str(api.sent[-1]["markup"]).count("pick:") == 2
 
     await cb(app, "pick:1")
+    await msg(app, "12345")
     assert len(app.pendings(OWNER)) == 1, app.pendings(OWNER)
     assert app.pendings(OWNER)[0].phone == "+201000000001"
     assert store.account("+201000000002") is not None
@@ -394,6 +404,28 @@ async def t_multi_pending():
     assert len(app.pendings(OWNER)) == 0
     assert "مسحت الرقم" in api.last()
     print("PASS 13: أكتر من رقم مستني — قائمة، اختيار، إعادة إرسال كود، ومسح رقم")
+
+
+async def t_paste_and_match():
+    codes = iter(["11111", "22222", "33333", "44444", "55555"])
+
+    def factory():
+        return FakeClient(expected_code=next(codes))
+
+    app, api, store = make_app(factory)
+    await cb(app, "addnum")
+    paste = "+201012345678\n+447700900123\n+12025550123\n+4915112345678\n+33612345678"
+    await msg(app, paste)
+    assert len(app.pendings(OWNER)) == 5, app.pendings(OWNER)
+    assert "بعتّ كود لـ <b>5</b> رقم" in api.last(), api.last()
+    phones = [p.phone for p in app.pendings(OWNER)]
+    assert phones == ["+201012345678", "+447700900123", "+12025550123", "+4915112345678", "+33612345678"], phones
+
+    await msg(app, "33333")   # كود الرقم التالت
+    assert len(app.pendings(OWNER)) == 4, app.pendings(OWNER)
+    assert store.account("+12025550123") is not None, store.accounts
+    assert "+12025550123" not in [p.phone for p in app.pendings(OWNER)]
+    print("PASS 14: لصق 5 أرقام من دول مختلفة + كود واحد عرف صاحبه لوحده")
 
 
 async def t_stale_callback():
@@ -435,6 +467,7 @@ async def main():
     await t_saved_chats()
     await t_swap_number()
     await t_multi_pending()
+    await t_paste_and_match()
     await t_stale_callback()
     await t_dev_and_channel()
     print("\nكل الاختبارات عدّت ✅")
