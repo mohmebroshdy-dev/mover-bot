@@ -38,7 +38,15 @@ from typing import Any, Awaitable, Callable, Optional
 from telethon import TelegramClient, errors, functions, utils
 from telethon.tl.functions.auth import ReportMissingCodeRequest, ResendCodeRequest
 from telethon.sessions import StringSession
-from telethon.tl.types import Chat, ChatInviteAlready, UserStatusOnline
+from telethon.tl.types import (
+    Chat,
+    ChatInviteAlready,
+    UserStatusLastMonth,
+    UserStatusLastWeek,
+    UserStatusOffline,
+    UserStatusOnline,
+    UserStatusRecently,
+)
 
 log = logging.getLogger("moverbot")
 
@@ -394,8 +402,40 @@ async def all_participants(client: TelegramClient, entity) -> list:
     return people
 
 
+BUCKET_NAMES = ["أونلاين", "آخر ساعة", "النهاردة", "آخر أيام", "قديم", "مخفي"]
+
+
 def is_online(user) -> bool:
     return isinstance(getattr(user, "status", None), UserStatusOnline)
+
+
+def rank_bucket(user) -> int:
+    """0 أونلاين، 1 آخر ساعة، 2 النهاردة، 3 آخر أيام، 4 قديم، 5 مخفي."""
+    status = getattr(user, "status", None)
+    if isinstance(status, UserStatusOnline):
+        return 0
+    if isinstance(status, UserStatusOffline):
+        was = getattr(status, "was_online", None)
+        age = (time.time() - was.timestamp()) if was else 10 ** 9
+        if age <= 3600:
+            return 1
+        if age <= 86400:
+            return 2
+        if age <= 3 * 86400:
+            return 3
+        return 4
+    if isinstance(status, UserStatusRecently):
+        return 3
+    if isinstance(status, (UserStatusLastWeek, UserStatusLastMonth)):
+        return 4
+    return 5
+
+
+def rank_sort_key(user):
+    status = getattr(user, "status", None)
+    was = getattr(status, "was_online", None)
+    stamp = was.timestamp() if was else 0
+    return (rank_bucket(user), -stamp)
 
 
 async def add_member(client: TelegramClient, dest, user) -> None:
@@ -495,29 +535,29 @@ class Mover:
         dest_ids = {u.id for u in await all_participants(self.client, dest)}
         log.info("destination has %s members", len(dest_ids))
 
+        people = [u for u in await all_participants(self.client, source)
+                  if not getattr(u, "bot", False) and not getattr(u, "deleted", False)
+                  and not getattr(u, "is_self", False)]
+        buckets = [0] * len(BUCKET_NAMES)
+        for person in people:
+            buckets[rank_bucket(person)] += 1
+        self.buckets = buckets
+        people.sort(key=rank_sort_key)
+        log.info("source has %s members, buckets=%s", len(people), buckets)
+
         processed = set(job.processed)
         added_this_run = 0
         since_rest = 0
 
         try:
-            async for user in self.client.iter_participants(source, aggressive=True):
+            for user in people:
                 if self.stop_requested:
                     job.status = "stopped"
                     break
-                if getattr(user, "bot", False) or getattr(user, "deleted", False):
-                    continue
-                if getattr(user, "is_self", False):
-                    continue
-
                 if user.id in dest_ids:
                     job.skipped += 1
                     continue
                 if user.id in processed:
-                    continue
-
-                # اللي مش أونلاين: مش بيتحسب ومش بيتعلم عليه
-                if not is_online(user):
-                    job.offline += 1
                     continue
 
                 name = utils.get_display_name(user) or str(user.id)
@@ -611,6 +651,7 @@ class Mover:
             "offline": self.job.offline,
             "failed": self.job.failed,
             "reasons": dict(self.job.reasons),
+            "buckets": getattr(self, "buckets", []),
         }
 
 
@@ -779,8 +820,10 @@ class App:
         parts = []
         if stats.get("skipped"):
             parts.append(f"متخطّى {stats['skipped']}")
-        if stats.get("offline"):
-            parts.append(f"مش أونلاين {stats['offline']}")
+        buckets = stats.get("buckets") or []
+        if buckets:
+            dist = " · ".join(f"{name} {count}" for name, count in zip(BUCKET_NAMES, buckets) if count)
+            parts.append(f"الترتيب: {dist}")
         if stats.get("failed"):
             reasons = stats.get("reasons") or {}
             top = sorted(reasons.items(), key=lambda kv: -kv[1])[:3]
@@ -1313,7 +1356,7 @@ class App:
                 header="<b>خلصت</b>",
                 extra=(
                     f"\n\nضفت <b>{job.added}</b> · متخطّى {job.skipped} "
-                    f"· مش أونلاين {job.offline} · فشل {job.failed}"
+                    f"· فشل {job.failed}"
                     + (("\n" + " · ".join(f"{reason_label(n)} {c}" for n, c in
                                           sorted(job.reasons.items(), key=lambda kv: -kv[1])))
                        if job.reasons else "")
