@@ -635,6 +635,19 @@ def human_duration(seconds: int) -> str:
     return f"{days} يوم" + (f" و{hours} ساعة" if hours else "")
 
 
+def parse_codes(text: str) -> Optional[list]:
+    """يسحب الأكواد من أي كلام (تيليجرام أو واتساب) — أي 4-6 أرقام في السطر."""
+    codes = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if re.search(r"\d{8,}", line):
+            return None
+        codes.extend(re.findall(r"\b\d{4,6}\b", line))
+    return codes or None
+
+
 def normalize_phone(raw: str) -> Optional[str]:
     digits = re.sub(r"[^\d+]", "", raw or "")
     if digits.startswith("00"):
@@ -797,6 +810,7 @@ class App:
         for i, item in enumerate(items):
             route = ROUTE_LABELS.get(item.route, ROUTE_LABELS["other"])
             rows.append([(f"📱 {item.phone} · {route}", f"pick:{i}")])
+            rows.append([("ابعت على SMS", f"sms:{i}"), ("ابعت بمكالمة", f"call:{i}")])
             rows.append([
                 ("ابعت تاني", f"rs:{i}"),
                 ("الكود موصلش", f"miss:{i}"),
@@ -882,20 +896,33 @@ class App:
         await self.show_pending(chat_id, note)
 
     async def send_code(self, chat_id: int, phone: str, resend: bool = False,
-                        quiet: bool = False) -> None:
+                        quiet: bool = False, want: str = "app") -> None:
+        """want: الطريق اللي بنطلبه (app / sms / call). تيليجرام هو اللي بيقرر في الآخر."""
         st = self.state(chat_id)
         existing = self.find_pending(chat_id, phone)
         try:
             if existing:
-                sent = await existing.client(ResendCodeRequest(phone_number=phone, phone_code_hash=existing.hash))
+                if want in ("sms", "call"):
+                    try:
+                        await existing.client(
+                            ReportMissingCodeRequest(
+                                phone_number=phone, phone_code_hash=existing.hash, mnc=""
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.info("report missing failed: %s", exc)
+                sent = await existing.client(
+                    ResendCodeRequest(phone_number=phone, phone_code_hash=existing.hash)
+                )
                 if getattr(sent, "phone_code_hash", None):
                     existing.hash = sent.phone_code_hash
                 existing.route = route_of(sent)
-                await self.show_pending(
-                    chat_id,
-                    f"اتبعت تاني على <code>{html.escape(phone)}</code> — الطريق: "
-                    f"<b>{ROUTE_LABELS.get(existing.route, ROUTE_LABELS['other'])}</b>.",
-                )
+                got = ROUTE_LABELS.get(existing.route, ROUTE_LABELS["other"])
+                asked = ROUTE_LABELS.get(want, ROUTE_LABELS["other"])
+                note = f"اتبعت على <code>{html.escape(phone)}</code> — الطريق: <b>{got}</b>."
+                if want in ("sms", "call") and existing.route != want:
+                    note += f"\nطلبت {asked}، بس تيليجرام اختار {got} — مفيش طريقة نجبره من هنا."
+                await self.show_pending(chat_id, note)
                 return
 
             client = await self.new_client()
@@ -1283,7 +1310,7 @@ class App:
             return
 
         st = self.state(chat_id)
-        if data.startswith(("pick:", "rs:", "dr:", "miss:")):
+        if data.startswith(("pick:", "rs:", "dr:", "miss:", "sms:", "call:")):
             kind, _, idx = data.partition(":")
             items = self.pendings(chat_id)
             try:
@@ -1302,6 +1329,8 @@ class App:
                     )
             elif kind == "rs":
                 await self.send_code(chat_id, item.phone, resend=True)
+            elif kind in ("sms", "call"):
+                await self.send_code(chat_id, item.phone, resend=True, want=kind)
             elif kind == "miss":
                 try:
                     await item.client(
@@ -1444,11 +1473,16 @@ class App:
                 if all(pasted):
                     await self.add_many(chat_id, pasted)
                     return
-                if all(re.fullmatch(r"\d{4,8}", ln) for ln in lines) and self.pendings(chat_id):
-                    await self.submit_codes(chat_id, lines)
+                codes = parse_codes(text)
+                if codes and self.pendings(chat_id):
+                    if len(codes) > 1:
+                        await self.submit_codes(chat_id, codes)
+                    else:
+                        await self.submit_code(chat_id, codes[0])
                     return
-            if self.pendings(chat_id) and lines and all(re.fullmatch(r"\d{4,8}", ln) for ln in lines):
-                await self.submit_code(chat_id, lines[0])
+            codes = parse_codes(text)
+            if self.pendings(chat_id) and codes:
+                await self.submit_code(chat_id, codes[0])
                 return
 
         if step in ("phone", "code", "pick"):
