@@ -428,6 +428,30 @@ async def t_paste_and_match():
     print("PASS 14: لصق 5 أرقام من دول مختلفة + كود واحد عرف صاحبه لوحده")
 
 
+async def t_bulk_codes():
+    codes = iter(["11111", "22222", "33333"])
+
+    def factory():
+        return FakeClient(expected_code=next(codes))
+
+    app, api, store = make_app(factory)
+    await cb(app, "addnum")
+    await msg(app, "+201012345678\n+447700900123\n+12025550123")
+    assert len(app.pendings(OWNER)) == 3, app.pendings(OWNER)
+
+    await msg(app, "99999\n33333\n11111")
+    last = api.last()
+    assert "اتفتح <b>2</b> رقم" in last, last
+    assert "+201012345678" in last and "+12025550123" in last, last
+    assert "1 كود اترفض" in last, last
+    assert len(app.pendings(OWNER)) == 1, app.pendings(OWNER)
+    assert store.account("+447700900123") is None
+
+    await msg(app, "88888\n77777")
+    assert "الأكواد كلها غلط، مفيش ولا رقم فتح" in api.last(), api.last()
+    print("PASS 15: لصقة أكواد — اتنين فتحوا، واحد اترفض، وملخص واضح؛ وكلها غلط ليها رسالة")
+
+
 async def t_stale_callback():
     """دوسة قديمة: تيليجرام بيرفض answerCallbackQuery، بس الفعل لازم يتنفّذ."""
     app, api, store = make_app(lambda: FakeClient())
@@ -468,6 +492,7 @@ async def main():
     await t_swap_number()
     await t_multi_pending()
     await t_paste_and_match()
+    await t_bulk_codes()
     await t_stale_callback()
     await t_dev_and_channel()
     print("\nكل الاختبارات عدّت ✅")
