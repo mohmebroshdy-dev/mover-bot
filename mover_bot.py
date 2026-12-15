@@ -913,6 +913,68 @@ class App:
             note += " دوس على الرقم اللي وصله الكود."
         await self.show_pending(chat_id, note)
 
+    async def submit_codes(self, chat_id: int, codes: list) -> None:
+        """لصقة أكواد: بيجرب كل كود على الأرقام المستنية، بهدوء وبحد أقصى للمحاولات."""
+        st = self.state(chat_id)
+        pending = [p for p in self.pendings(chat_id) if p.step == "code"]
+        if not pending:
+            await self.show_pending(chat_id, "مفيش أرقام مستنية كود.")
+            return
+
+        logged, rejected, attempts = [], 0, 0
+        max_attempts = max(10, len(pending) * 2)
+        for code in codes:
+            if attempts >= max_attempts:
+                break
+            matched = None
+            for item in list(pending):
+                if attempts >= max_attempts:
+                    break
+                attempts += 1
+                try:
+                    await item.client.sign_in(phone=item.phone, code=code, phone_code_hash=item.hash)
+                except errors.SessionPasswordNeededError:
+                    item.step = "2fa"
+                    st["picked"] = item.phone
+                    st["step"] = "2fa"
+                    await self.api.send(chat_id, ASK_PASSWORD)
+                    return
+                except errors.PhoneCodeInvalidError:
+                    await asyncio.sleep(1.2)  # تهدئة بين المحاولات
+                    continue
+                except errors.PhoneCodeExpiredError:
+                    continue
+                except errors.FloodWaitError as exc:
+                    note = (f"تيليجرام قال استنى <b>{human_duration(exc.seconds)}</b>.\n"
+                            f"اللي فتح قبل كده: {len(logged)} رقم.")
+                    await self.show_pending(chat_id, note)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("bulk sign_in %s: %s", item.phone, exc)
+                    continue
+                matched = item
+                break
+
+            if matched:
+                pending.remove(matched)
+                await self.finish_login(chat_id, matched, quiet=True)
+                logged.append(matched.phone)
+            else:
+                rejected += 1
+            await asyncio.sleep(0.8)
+
+        if not logged:
+            await self.show_pending(chat_id, "الأكواد كلها غلط، مفيش ولا رقم فتح.")
+            return
+
+        lines = [f"✅ <code>{html.escape(p)}</code> دخل" for p in logged]
+        if rejected:
+            lines.append(f"❌ {rejected} كود اترفض")
+        body = "\n".join(lines) + f"\n\nاتفتح <b>{len(logged)}</b> رقم."
+        if self.pendings(chat_id):
+            body += f" فاضل {len(self.pendings(chat_id))} مستني."
+        await self.show_pending(chat_id, body)
+
     async def submit_password(self, chat_id: int, password: str) -> None:
         st = self.state(chat_id)
         target = self.find_pending(chat_id, st.get("picked", ""))
@@ -927,7 +989,7 @@ class App:
             return
         await self.finish_login(chat_id, target)
 
-    async def finish_login(self, chat_id: int, item) -> None:
+    async def finish_login(self, chat_id: int, item, quiet: bool = False) -> None:
         st = self.state(chat_id)
         client = item.client
         session = client.session.save()
@@ -968,6 +1030,8 @@ class App:
             await self.resume_job(chat_id)
             return
 
+        if quiet:
+            return
         note = f"الرقم <b>{html.escape(name or item.phone)}</b> دخل ✅"
         if self.pendings(chat_id):
             await self.show_pending(chat_id, note + "\nفاضل أرقام تانية مستنية الكود.")
@@ -1300,6 +1364,16 @@ class App:
         st = self.state(chat_id)
         step = st.get("step", "idle")
 
+        # لو فيه أرقام مستنية، أي رسالة أرقام قصيرة تتحسب كود/أكواد
+        if self.pendings(chat_id) and step not in ("api_id", "api_hash", "phone", "2fa", "source", "dest"):
+            digit_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if digit_lines and all(re.fullmatch(r"\d{4,8}", ln) for ln in digit_lines):
+                if len(digit_lines) > 1:
+                    await self.submit_codes(chat_id, digit_lines)
+                else:
+                    await self.submit_code(chat_id, digit_lines[0])
+                return
+
         if step in ("phone", "code", "pick"):
             digits = re.sub(r"\D", "", text)
             phone = normalize_phone(text)
@@ -1323,6 +1397,9 @@ class App:
                 if skipped:
                     note += f"\nاتخطى {len(skipped)} (مضاف قبل كده أو مش مقبول)."
                 await self.show_pending(chat_id, note)
+                return
+            if len(lines) > 1 and all(re.fullmatch(r"\d{4,8}", ln) for ln in lines):
+                await self.submit_codes(chat_id, lines)
                 return
             if looks_like_phone:
                 await self.add_number(chat_id, phone)
