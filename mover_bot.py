@@ -837,6 +837,23 @@ class App:
 
         await self.send_code(chat_id, phone, quiet=quiet)
 
+    async def add_many(self, chat_id: int, phones: list) -> None:
+        """لصقة أرقام: يطلب كود لكل واحد ويجمعهم في رسالة واحدة."""
+        added, skipped = [], []
+        for ph in phones:
+            if self.find_pending(chat_id, ph) or self.store.account(ph):
+                skipped.append(ph)
+                continue
+            await self.add_number(chat_id, ph, quiet=True)
+            if self.find_pending(chat_id, ph):
+                added.append(ph)
+            else:
+                skipped.append(ph)
+        note = f"بعتّ كود لـ <b>{len(added)}</b> رقم."
+        if skipped:
+            note += f"\nاتخطى {len(skipped)} (مضاف قبل كده أو مش مقبول)."
+        await self.show_pending(chat_id, note)
+
     async def send_code(self, chat_id: int, phone: str, resend: bool = False, quiet: bool = False) -> None:
         st = self.state(chat_id)
         existing = self.find_pending(chat_id, phone)
@@ -1365,13 +1382,18 @@ class App:
         step = st.get("step", "idle")
 
         # لو فيه أرقام مستنية، أي رسالة أرقام قصيرة تتحسب كود/أكواد
-        if self.pendings(chat_id) and step not in ("api_id", "api_hash", "phone", "2fa", "source", "dest"):
-            digit_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            if digit_lines and all(re.fullmatch(r"\d{4,8}", ln) for ln in digit_lines):
-                if len(digit_lines) > 1:
-                    await self.submit_codes(chat_id, digit_lines)
-                else:
-                    await self.submit_code(chat_id, digit_lines[0])
+        if step not in ("api_id", "api_hash", "2fa", "source", "dest"):
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(lines) > 1:
+                pasted = [normalize_phone(ln) for ln in lines]
+                if all(pasted):
+                    await self.add_many(chat_id, pasted)
+                    return
+                if all(re.fullmatch(r"\d{4,8}", ln) for ln in lines) and self.pendings(chat_id):
+                    await self.submit_codes(chat_id, lines)
+                    return
+            if self.pendings(chat_id) and lines and all(re.fullmatch(r"\d{4,8}", ln) for ln in lines):
+                await self.submit_code(chat_id, lines[0])
                 return
 
         if step in ("phone", "code", "pick"):
@@ -1380,24 +1402,6 @@ class App:
             looks_like_phone = bool(phone) and (
                 text.strip().startswith(("+", "00")) or len(digits) >= 8
             )
-            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            pasted = [normalize_phone(ln) for ln in lines]
-            if len(lines) > 1 and all(pasted):
-                added, skipped = [], []
-                for ph in pasted:
-                    if self.find_pending(chat_id, ph) or self.store.account(ph):
-                        skipped.append(ph)
-                        continue
-                    await self.add_number(chat_id, ph, quiet=True)
-                    if self.find_pending(chat_id, ph):
-                        added.append(ph)
-                    else:
-                        skipped.append(ph)
-                note = f"بعتّ كود لـ <b>{len(added)}</b> رقم."
-                if skipped:
-                    note += f"\nاتخطى {len(skipped)} (مضاف قبل كده أو مش مقبول)."
-                await self.show_pending(chat_id, note)
-                return
             if len(lines) > 1 and all(re.fullmatch(r"\d{4,8}", ln) for ln in lines):
                 await self.submit_codes(chat_id, lines)
                 return
