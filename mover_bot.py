@@ -143,7 +143,7 @@ RESUME_KB = kb([("كمّل النقل", "resume")], [("المنيو", "menu")])
 
 
 def chat_kb(which: str) -> dict:
-    return kb([("تغيير الشات", f"edit{which}")], [("المنيو", "menu")])
+    return kb([("تغيير الشات", f"edit:{which}")], [("المنيو", "menu")])
 MAIN_KB = kb(
     [("أضف رقم", "addnum")],
     [("📥 الشات اللي هناخد منه", "setsrc")],
@@ -1384,13 +1384,18 @@ class App:
         elif data in ("setsrc", "setdst"):
             which = "source" if data == "setsrc" else "dest"
             title = "الشات اللي هناخد منه" if which == "source" else "الشات اللي هننقل له"
+            saved = self.saved_chat(chat_id, which)
+            if not saved:
+                st["step"] = which
+                await self.api.send(chat_id, ASK_SOURCE if which == "source" else ASK_DEST, MAIN_KB)
+                return
             await self.api.send(
                 chat_id,
                 screen(title, f"الحالي: <b>{html.escape(self.saved_label(chat_id, which))}</b>"),
                 chat_kb(which),
             )
-        elif data in ("editsrc", "editdst"):
-            which = "source" if data == "editsrc" else "dest"
+        elif data in ("edit:source", "edit:dest"):
+            which = "source" if data == "edit:source" else "dest"
             st["step"] = which
             await self.api.send(chat_id, ASK_SOURCE if which == "source" else ASK_DEST, MAIN_KB)
         elif data == "dev":
