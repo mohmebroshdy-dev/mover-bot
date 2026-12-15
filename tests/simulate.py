@@ -552,6 +552,51 @@ async def t_live_paste():
     print("PASS 16: اللصقة الحقيقية (10 أرقام) من المنيو طلبت كود لكل واحد")
 
 
+async def t_silent_refusal():
+    """تيليجرام بيرد ok لكن بيرفض العضو بصمت (missing_invitees)."""
+    src = [user(1, "أ"), user(2, "ب"), user(3, "ج")]
+
+    async def fake_add(client, d, u):
+        if u.id == 1:
+            return "premium_would_allow_invite"
+        if u.id == 3:
+            return "missing_invitees"
+        return None
+
+    mb.add_member = fake_add
+    client = FakeClient(members=src)
+    app, api, store = make_app(lambda: client)
+    dest_calls = {"n": 0}
+    dest_before = []
+    dest_after = [user(2, "ب")]
+
+    async def resolve(cl, ref):
+        return Channel(id=1 if "src" in ref else 2, title=ref, photo=None, date=None, megagroup=True)
+
+    async def participants(cl, entity):
+        if entity.id == 2:
+            dest_calls["n"] += 1
+            return dest_before if dest_calls["n"] == 1 else dest_after
+        return src
+
+    mb.resolve_chat = resolve
+    mb.all_participants = participants
+    app.clients[OWNER] = client
+    app.save_chat(OWNER, "source", "src", "شات")
+    app.save_chat(OWNER, "dest", "dst", "شات")
+    app.state(OWNER).update({"step": "confirm", "phone": "+2010999"})
+    await cb(app, "go")
+    await asyncio.sleep(0.4)
+
+    final = api.edited[-1]["text"]
+    assert "ضفت <b>1</b>" in final, final
+    assert "وصلوا فعلاً <b>1</b>" in final, final
+    assert "محتاج حساب بريميم" not in final
+    assert "محتاج حساب بريميوم 1" in final, final
+    assert "تيليجرام رفضه بصمت 1" in final, final
+    print("PASS 23: الرفض الصامت بيتحسب رفض مش إضافة، والعدّاد النهائي بيأكد اللي وصل فعلاً")
+
+
 async def t_ranking():
     """الترتيب: أونلاين ← آخر ساعة ← النهاردة ← آخر أيام ← قديم ← مخفي."""
     now = datetime.now(timezone.utc)
@@ -700,6 +745,7 @@ async def main():
     await t_every_button()
     await t_code_in_text()
     await t_routes()
+    await t_silent_refusal()
     await t_ranking()
     await t_reasons()
     await t_stale_callback()
