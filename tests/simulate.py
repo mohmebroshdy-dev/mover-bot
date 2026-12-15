@@ -320,17 +320,13 @@ async def t_saved_chats():
     app.clients[OWNER] = client
 
     await cb(app, "setsrc")
-    assert "الحالي:" in api.last() and "مش متحددة" in api.last(), api.last()
-    assert "تغيير الشات" in str(api.sent[-1]["markup"]), api.last()
-    await cb(app, "editsrc")
     assert "لينك الشات" in api.last(), api.last()
     await msg(app, "https://t.me/srcgroup")
     assert "اتحفظت" in api.last() and "اسم https://t.me/srcgroup" in api.last(), api.last()
     assert "📥 الشات اللي هناخد منه: <b>اسم https://t.me/srcgroup</b>" in api.last()
 
     await cb(app, "setdst")
-    assert "تغيير الشات" in str(api.sent[-1]["markup"])
-    await cb(app, "editdst")
+    assert "لينك الشات" in api.last(), api.last()
     await msg(app, "https://t.me/dstgroup")
     assert "📤 الشات اللي هننقل له: <b>اسم https://t.me/dstgroup</b>" in api.last(), api.last()
 
@@ -456,6 +452,53 @@ async def t_bulk_codes():
     print("PASS 15: لصقة أكواد — اتنين فتحوا، واحد اترفض، وملخص واضح؛ وكلها غلط ليها رسالة")
 
 
+async def t_live_chat_sequence():
+    """نفس اللي حصل لايف: دوس الشات، دوس تغيير، ابعت اللينك."""
+    async def resolve(cl, ref):
+        return Channel(id=1, title=f"اسم {ref}", photo=None, date=None, megagroup=True)
+
+    mb.resolve_chat = resolve
+    app, api, store = make_app(lambda: FakeClient())
+    app.clients[OWNER] = FakeClient()
+
+    await cb(app, "setsrc")                      # مفيش محفوظ → يسأل على اللينك
+    assert "لينك الشات" in api.last(), api.last()
+    await msg(app, "https://t.me/mychat")
+    assert "اتحفظت" in api.last() and "mychat" in api.last(), api.last()
+
+    await cb(app, "setsrc")                      # محفوظ → يعرض الحالي + تغيير
+    assert "الحالي" in api.last(), api.last()
+    btn = [b for row in api.sent[-1]["markup"]["inline_keyboard"] for b in row
+           if b["callback_data"].startswith("edit:")][0]
+    await cb(app, btn["callback_data"])          # الزرار الحقيقي من الكيبورد
+    assert "لينك الشات" in api.last(), api.last()
+    await msg(app, "https://t.me/otherchat")
+    assert "otherchat" in api.last(), api.last()
+    assert app.saved_chat(OWNER, "source")["ref"] == "https://t.me/otherchat"
+    print("PASS 19: سيناريو الشات لايف — عرض، تغيير، وحفظ اللينك الجديد")
+
+
+async def t_every_button():
+    """كل زرار في كل كيبورد لازم يعمل حاجة — مفيش زرار ميت."""
+    boards = [mb.MAIN_KB, mb.CONFIRM_KB, mb.RUN_KB, mb.NEW_NUMBER_KB, mb.RETRY_KB,
+              mb.ASK_PHONE_KB, mb.RESUME_KB, mb.chat_kb("source"), mb.chat_kb("dest")]
+    datas = set()
+    for b in boards:
+        for row in b["inline_keyboard"]:
+            for btn in row:
+                datas.add(btn["callback_data"])
+    dead = []
+    for d in sorted(datas):
+        app, api, store = make_app(lambda: FakeClient())
+        app.clients[OWNER] = FakeClient()
+        before = api.sent_count
+        await cb(app, d)
+        if api.sent_count == before:
+            dead.append(d)
+    assert not dead, f"زرار ميت: {dead}"
+    print(f"PASS 20: كل الأزرار ({len(datas)}) بتعمل حاجة — مفيش زرار ميت")
+
+
 async def t_code_in_text():
     """كود جاي من واتساب أو منسوخ مع كلام حواليه."""
     app, api, store = make_app(lambda: FakeClient())
@@ -550,6 +593,8 @@ async def main():
     await t_paste_and_match()
     await t_bulk_codes()
     await t_live_paste()
+    await t_live_chat_sequence()
+    await t_every_button()
     await t_code_in_text()
     await t_routes()
     await t_stale_callback()
