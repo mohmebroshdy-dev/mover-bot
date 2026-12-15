@@ -5,6 +5,7 @@
 import asyncio
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -264,12 +265,12 @@ async def t_run_live_message():
 
     progress_sends = [m for m in api.sent if "النقل شغال" in m["text"]]
     assert len(progress_sends) == 1, f"رسالة تقدم واحدة بس، لقيت {len(progress_sends)}"
-    assert calls == [1, 2, 6], calls
+    assert calls == [1, 2, 6, 3], calls
     assert all(e["id"] == progress_sends[0]["id"] for e in api.edited), "التعديل على نفس الرسالة"
     texts = [e["text"] for e in api.edited]
     assert any("تمت إضافة بلاك · 1" in t and "<blockquote>" in t for t in texts), texts[:3]
     assert any("تمت إضافة أحمد · 2" in t for t in texts)
-    assert "مش أونلاين" in texts[-1]
+    assert "الترتيب" in texts[-1]
     assert "خلصت" in api.edited[-1]["text"]
     print("PASS 7: رسالة واحدة بتتعدل في مكانها + الأسماء والعدّاد + التخطي")
 
@@ -551,6 +552,47 @@ async def t_live_paste():
     print("PASS 16: اللصقة الحقيقية (10 أرقام) من المنيو طلبت كود لكل واحد")
 
 
+async def t_ranking():
+    """الترتيب: أونلاين ← آخر ساعة ← النهاردة ← آخر أيام ← قديم ← مخفي."""
+    now = datetime.now(timezone.utc)
+    people = [
+        User(id=1, first_name="مخفي", status=None),
+        User(id=2, first_name="قديم", status=UserStatusOffline(was_online=now - timedelta(days=30))),
+        User(id=3, first_name="آخر أيام", status=UserStatusOffline(was_online=now - timedelta(days=2))),
+        User(id=4, first_name="النهاردة", status=UserStatusOffline(was_online=now - timedelta(hours=5))),
+        User(id=5, first_name="آخر ساعة", status=UserStatusOffline(was_online=now - timedelta(minutes=20))),
+        User(id=6, first_name="أونلاين", status=UserStatusOnline(expires=None)),
+    ]
+    order = []
+
+    async def fake_add(client, d, u):
+        order.append(u.id)
+
+    mb.add_member = fake_add
+    client = FakeClient(members=people)
+    app, api, store = make_app(lambda: client)
+
+    async def resolve(cl, ref):
+        return Channel(id=1 if "src" in ref else 2, title=ref, photo=None, date=None, megagroup=True)
+
+    async def participants(cl, entity):
+        return [] if entity.id == 2 else people
+
+    mb.resolve_chat = resolve
+    mb.all_participants = participants
+    app.clients[OWNER] = client
+    app.save_chat(OWNER, "source", "src", "شات")
+    app.save_chat(OWNER, "dest", "dst", "شات")
+    app.state(OWNER).update({"step": "confirm", "phone": "+2010888"})
+    await cb(app, "go")
+    await asyncio.sleep(0.4)
+
+    assert order == [6, 5, 4, 3, 2, 1], order
+    last = api.edited[-1]["text"]
+    assert "أونلاين 1" in last and "آخر ساعة 1" in last and "مخفي 1" in last, last
+    print("PASS 22: الترتيب بالأحدث ظهورًا الأول ومفيش فلتر أونلاين بس")
+
+
 async def t_reasons():
     """أسباب الفشل بتتعدّ وتتعرض، وChatWriteForbidden بيوقف النقل زي PeerFlood."""
     src = [user(1, "أ"), user(2, "ب"), user(3, "ج")]
@@ -595,6 +637,11 @@ async def t_reasons():
 
     mb.add_member = fake_add2
     client2 = FakeClient(members=src2)
+
+    async def participants2(cl, entity):
+        return [] if entity.id == 2 else src2
+
+    mb.all_participants = participants2
     app2, api2, store2 = make_app(lambda: client2)
     app2.clients[OWNER] = client2
     app2.save_chat(OWNER, "source", "src", "شات")
@@ -653,6 +700,7 @@ async def main():
     await t_every_button()
     await t_code_in_text()
     await t_routes()
+    await t_ranking()
     await t_reasons()
     await t_stale_callback()
     await t_dev_and_channel()
