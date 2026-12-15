@@ -440,6 +440,7 @@ class Job:
     offline: int = 0
     failed: int = 0
     status: str = "idle"
+    reasons: dict = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict) -> "Job":
@@ -452,6 +453,7 @@ class Job:
             offline=int(data.get("offline", 0)),
             failed=int(data.get("failed", 0)),
             status=data.get("status", "idle"),
+            reasons=dict(data.get("reasons", {})),
         )
 
     def as_dict(self) -> dict:
@@ -464,6 +466,7 @@ class Job:
             "offline": self.offline,
             "failed": self.failed,
             "status": self.status,
+            "reasons": self.reasons,
         }
 
 
@@ -539,20 +542,34 @@ class Mover:
                         processed.add(user.id)
                         self._persist()
                         continue
-                except SOFT_ERRORS:
+                except SOFT_ERRORS as exc:
                     job.failed += 1
+                    name = type(exc).__name__
+                    job.reasons[name] = job.reasons.get(name, 0) + 1
                     processed.add(user.id)
                     self._persist()
+                    if self.hooks.on_progress:
+                        await self.hooks.on_progress(self.snapshot(added_this_run))
                     continue
                 except errors.ChatAdminRequiredError as exc:
                     job.status = "error"
                     self._persist()
                     raise MoverError("الحساب مش أدمن في شات الهدف، فمش قادر يضيف.") from exc
+                except errors.ChatWriteForbiddenError as exc:
+                    # تيليجرام بيرفض الكتابة/الإضافة للحساب نفسه — زي PeerFlood
+                    job.status = "restricted"
+                    job.reasons["ChatWriteForbiddenError"] = job.reasons.get("ChatWriteForbiddenError", 0) + 1
+                    self._persist()
+                    raise Restricted(added_this_run, "chatwriteforbidden") from exc
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("add failed: %s", type(exc).__name__)
+                    name = type(exc).__name__
+                    log.warning("add failed: %s", name)
                     job.failed += 1
+                    job.reasons[name] = job.reasons.get(name, 0) + 1
                     processed.add(user.id)
                     self._persist()
+                    if self.hooks.on_progress:
+                        await self.hooks.on_progress(self.snapshot(added_this_run))
                     continue
 
                 # نجح
@@ -593,12 +610,34 @@ class Mover:
             "skipped": self.job.skipped,
             "offline": self.job.offline,
             "failed": self.job.failed,
+            "reasons": dict(self.job.reasons),
         }
 
 
 # --------------------------------------------------------------------------
 # التطبيق: الأسئلة والأزرار والتشغيل
 # --------------------------------------------------------------------------
+
+
+REASON_LABELS = {
+    "UserPrivacyRestrictedError": "خصوصية مقفولة",
+    "UserNotMutualContactError": "مش جهة اتصال",
+    "UserChannelsTooMuchError": "في قنوات كتير",
+    "UsersTooMuchError": "عدد كبير",
+    "UserAlreadyParticipantError": "موجود بالفعل",
+    "ChatWriteForbiddenError": "ممنوع يكتب/يضيف",
+    "ChatAdminRequiredError": "مش أدمن",
+    "UserKickedError": "مطرود من الشات",
+    "UserBannedInChannelError": "محظور في الشات",
+    "InputUserDeactivatedError": "حساب مقفول",
+    "UserDeactivatedBanError": "حساب موقوف",
+    "FloodWaitError": "استنى (FloodWait)",
+    "PeerFloodError": "الرقم متقيد (PeerFlood)",
+}
+
+
+def reason_label(name: str) -> str:
+    return REASON_LABELS.get(name, name)
 
 
 ROUTE_LABELS = {
@@ -743,7 +782,10 @@ class App:
         if stats.get("offline"):
             parts.append(f"مش أونلاين {stats['offline']}")
         if stats.get("failed"):
-            parts.append(f"فشل {stats['failed']}")
+            reasons = stats.get("reasons") or {}
+            top = sorted(reasons.items(), key=lambda kv: -kv[1])[:3]
+            detail = " · ".join(f"{reason_label(n)} {c}" for n, c in top)
+            parts.append(f"فشل {stats['failed']}" + (f" ({detail})" if detail else ""))
         tail = " · ".join(parts)
         body = f"{head}\n\n<blockquote>{block}</blockquote>"
         if tail:
@@ -1272,6 +1314,9 @@ class App:
                 extra=(
                     f"\n\nضفت <b>{job.added}</b> · متخطّى {job.skipped} "
                     f"· مش أونلاين {job.offline} · فشل {job.failed}"
+                    + (("\n" + " · ".join(f"{reason_label(n)} {c}" for n, c in
+                                          sorted(job.reasons.items(), key=lambda kv: -kv[1])))
+                       if job.reasons else "")
                 ),
                 markup=MAIN_KB,
             )
