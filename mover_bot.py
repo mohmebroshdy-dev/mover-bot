@@ -402,7 +402,7 @@ async def all_participants(client: TelegramClient, entity) -> list:
     return people
 
 
-BUCKET_NAMES = ["أونلاين", "آخر ساعة", "النهاردة", "آخر أيام", "قديم", "مخفي"]
+BUCKET_NAMES = ["أونلاين", "آخر ساعة", "آخر 90 يوم", "قديم", "مخفي"]
 
 
 def is_online(user) -> bool:
@@ -410,7 +410,7 @@ def is_online(user) -> bool:
 
 
 def rank_bucket(user) -> int:
-    """0 أونلاين، 1 آخر ساعة، 2 النهاردة، 3 آخر أيام، 4 قديم، 5 مخفي."""
+    """0 أونلاين، 1 آخر ساعة، 2 آخر 90 يوم، 3 قديم، 4 مخفي."""
     status = getattr(user, "status", None)
     if isinstance(status, UserStatusOnline):
         return 0
@@ -419,16 +419,14 @@ def rank_bucket(user) -> int:
         age = (time.time() - was.timestamp()) if was else 10 ** 9
         if age <= 3600:
             return 1
-        if age <= 86400:
+        if age <= 90 * 86400:
             return 2
-        if age <= 3 * 86400:
-            return 3
-        return 4
-    if isinstance(status, UserStatusRecently):
         return 3
+    if isinstance(status, UserStatusRecently):
+        return 2
     if isinstance(status, (UserStatusLastWeek, UserStatusLastMonth)):
-        return 4
-    return 5
+        return 3
+    return 4
 
 
 def rank_sort_key(user):
@@ -477,6 +475,7 @@ class Hooks:
     on_added: Optional[Callable[[str, int], Awaitable[None]]] = None
     on_progress: Optional[Callable[[dict], Awaitable[None]]] = None
     on_wait: Optional[Callable[[int], Awaitable[None]]] = None
+    on_bucket: Optional[Callable[[str, int], Awaitable[None]]] = None
 
 
 @dataclass
@@ -548,10 +547,15 @@ class Mover:
                   if not getattr(u, "bot", False) and not getattr(u, "deleted", False)
                   and not getattr(u, "is_self", False)]
         buckets = [0] * len(BUCKET_NAMES)
+        groups = [[] for _ in BUCKET_NAMES]
         for person in people:
-            buckets[rank_bucket(person)] += 1
+            idx = rank_bucket(person)
+            buckets[idx] += 1
+            groups[idx].append(person)
+        for group in groups:
+            group.sort(key=rank_sort_key)
         self.buckets = buckets
-        people.sort(key=rank_sort_key)
+        ordered = [person for group in groups for person in group]
         self.dest_entity = dest
         self.dest_before = dest_ids
         log.info("source has %s members, buckets=%s", len(people), buckets)
@@ -561,7 +565,13 @@ class Mover:
         since_rest = 0
 
         try:
-            for user in people:
+            current_bucket = None
+            for user in ordered:
+                bucket = rank_bucket(user)
+                if bucket != current_bucket:
+                    current_bucket = bucket
+                    if self.hooks.on_bucket:
+                        await self.hooks.on_bucket(BUCKET_NAMES[bucket], buckets[bucket])
                 if self.stop_requested:
                     job.status = "stopped"
                     break
@@ -850,7 +860,7 @@ class App:
             parts.append(f"متخطّى {stats['skipped']}")
         buckets = stats.get("buckets") or []
         if buckets:
-            dist = " · ".join(f"{name} {count}" for name, count in zip(BUCKET_NAMES, buckets) if count)
+            dist = " · ".join(f"{name} {count}" for name, count in zip(BUCKET_NAMES, buckets))
             parts.append(f"الترتيب: {dist}")
         if stats.get("failed"):
             reasons = stats.get("reasons") or {}
@@ -1349,12 +1359,17 @@ class App:
         async def on_progress(stats: dict) -> None:
             self.last_stats[chat_id] = stats
 
+        async def on_bucket(name: str, count: int) -> None:
+            lines = self.log_lines.setdefault(chat_id, [])
+            lines.append(f"— {name} ({count}) —")
+            await self.update_progress(chat_id, markup=RUN_KB)
+
         async def on_wait(seconds: int) -> None:
             await self.update_progress(
                 chat_id, extra=f"\n\n⏳ مستني {human_duration(seconds)}…", markup=RUN_KB
             )
 
-        return Hooks(on_added=on_added, on_progress=on_progress, on_wait=on_wait)
+        return Hooks(on_added=on_added, on_progress=on_progress, on_wait=on_wait, on_bucket=on_bucket)
 
     async def _landed(self, mover: Mover):
         try:
