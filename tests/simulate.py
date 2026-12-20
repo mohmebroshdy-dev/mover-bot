@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import mover_bot as mb
 from telethon import errors
-from telethon.tl.types import Channel, User, UserStatusOffline, UserStatusOnline
+from telethon.tl.types import Channel, User, UserStatusOffline, UserStatusOnline, UserStatusRecently
 from telethon.tl.types.auth import SentCodeTypeApp, SentCodeTypeSms
 
 ONLINE = UserStatusOnline(expires=None)
@@ -598,15 +598,16 @@ async def t_silent_refusal():
 
 
 async def t_ranking():
-    """الترتيب: أونلاين ← آخر ساعة ← النهاردة ← آخر أيام ← قديم ← مخفي."""
+    """الترتيب: أونلاين ← آخر ساعة ← آخر 90 يوم ← قديم ← مخفي، وفئة كاملة قبل اللي بعدها."""
     now = datetime.now(timezone.utc)
     people = [
         User(id=1, first_name="مخفي", status=None),
-        User(id=2, first_name="قديم", status=UserStatusOffline(was_online=now - timedelta(days=30))),
-        User(id=3, first_name="آخر أيام", status=UserStatusOffline(was_online=now - timedelta(days=2))),
-        User(id=4, first_name="النهاردة", status=UserStatusOffline(was_online=now - timedelta(hours=5))),
+        User(id=2, first_name="قديم", status=UserStatusOffline(was_online=now - timedelta(days=200))),
+        User(id=3, first_name="آخر 90 يوم", status=UserStatusOffline(was_online=now - timedelta(days=40))),
+        User(id=4, first_name="حديث", status=UserStatusRecently()),
         User(id=5, first_name="آخر ساعة", status=UserStatusOffline(was_online=now - timedelta(minutes=20))),
         User(id=6, first_name="أونلاين", status=UserStatusOnline(expires=None)),
+        User(id=7, first_name="أونلاين 2", status=UserStatusOnline(expires=None)),
     ]
     order = []
 
@@ -632,10 +633,15 @@ async def t_ranking():
     await cb(app, "go")
     await asyncio.sleep(0.4)
 
-    assert order == [6, 5, 4, 3, 2, 1], order
-    last = api.edited[-1]["text"]
-    assert "أونلاين 1" in last and "آخر ساعة 1" in last and "مخفي 1" in last, last
-    print("PASS 22: الترتيب بالأحدث ظهورًا الأول ومفيش فلتر أونلاين بس")
+    # الاتنين أونلاين الأول، وبعدين آخر ساعة، وبعدين آخر 90 يوم، وبعدين قديم، وبعدين مخفي
+    assert order == [6, 7, 5, 3, 4, 2, 1], order
+    texts = [e["text"] for e in api.edited]
+    assert any("— أونلاين (2) —" in t for t in texts), texts
+    assert any("— آخر ساعة (1) —" in t for t in texts), texts
+    last = texts[-1]
+    for label, count in (("أونلاين", 2), ("آخر ساعة", 1), ("آخر 90 يوم", 2), ("قديم", 1), ("مخفي", 1)):
+        assert f"{label} {count}" in last, (label, last)
+    print("PASS 22: الترتيب أونلاين ← آخر ساعة ← آخر 90 يوم ← قديم ← مخفي، وكل فئة بتخلص قبل اللي بعدها")
 
 
 async def t_reasons():
