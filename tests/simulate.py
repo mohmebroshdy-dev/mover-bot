@@ -732,6 +732,42 @@ async def t_dev_and_channel():
     print("PASS 9: أزرار المطور وقناة التحديثات")
 
 
+async def t_restricted_guard():
+    """رقم لسه متقيد: «ابدأ» مش بيحاول يضيف خالص، بيقول متقيد ويقف."""
+    src = [user(1, "أ"), user(2, "ب")]
+    added = []
+
+    async def fake_add(client, d, u):
+        added.append(u.id)
+
+    mb.add_member = fake_add
+    client = FakeClient(members=src)
+    app, api, store = make_app(lambda: client)
+
+    async def resolve(cl, ref):
+        return Channel(id=1 if "src" in ref else 2, title=ref, photo=None, date=None, megagroup=True)
+
+    async def participants(cl, entity):
+        return [] if entity.id == 2 else src
+
+    mb.resolve_chat = resolve
+    mb.all_participants = participants
+    app.clients[OWNER] = client
+    app.save_chat(OWNER, "source", "src", "شات")
+    app.save_chat(OWNER, "dest", "dst", "شات")
+    app.state(OWNER).update({"step": "confirm", "phone": "+2010999"})
+    app.mark_restricted("+2010999", 3600)
+
+    await cb(app, "go")
+    await asyncio.sleep(0.3)
+
+    assert added == [], added
+    last = api.sent[-1]["text"]
+    assert "متقيد" in last and "مش هحاول أضيف" in last, last
+    assert app.state(OWNER)["step"] == "restricted", app.state(OWNER)
+    print("PASS 24: رقم متقيد → مفيش أي محاولة إضافة، رسالة تقيد وبس")
+
+
 async def main():
     await t_menu()
     await t_add_number_ok_no_2fa()
@@ -753,6 +789,7 @@ async def main():
     await t_routes()
     await t_silent_refusal()
     await t_ranking()
+    await t_restricted_guard()
     await t_reasons()
     await t_stale_callback()
     await t_dev_and_channel()
