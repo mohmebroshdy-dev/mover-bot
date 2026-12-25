@@ -1322,6 +1322,19 @@ class App:
             await self.start_job(chat_id)
             return
 
+        phone = st.get("phone") or self.store.get("active_phone") or ""
+        blocked = self.restriction_of(phone)
+        if blocked and blocked["left"] > 0:
+            extra = (f"\n⏳ فاضل <b>{human_duration(blocked['left'])}</b>." if blocked["known"]
+                     else "\nاستنى لحد ما يتفك (تيليجرام مش بيقول المدة)، أو كمّل برقم تاني.")
+            await self.api.send(
+                chat_id,
+                NUMBER_RESTRICTED + "\nمش هحاول أضيف على الرقم ده وهو متقيد." + extra,
+                NEW_NUMBER_KB,
+            )
+            st["step"] = "restricted"
+            return
+
         saved = self.store.get("job") or {}
         resumable = (
             saved.get("source") == src["ref"]
